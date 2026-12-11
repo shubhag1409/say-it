@@ -1,4 +1,4 @@
-//! Encrypted binary SSD storage engine for Wispr Byte.
+//! Encrypted binary SSD storage engine for Say it.
 //!
 //! All state (`config.bin`, `history.bin`, `corrections.bin`, `profiles.bin`, `ngrams.bin`)
 //! lives in binary DPAPI-keyed encrypted records on SSD — never plaintext, JSON, or CSV,

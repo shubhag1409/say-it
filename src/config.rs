@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const APP_NAME: &str = "Wispr Byte";
+pub const APP_NAME: &str = "Say it";
 pub const GLOBAL_APP_ID: &str = "__global__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,12 +71,16 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn ensure() -> Self {
-        let root = if let Ok(override_dir) = std::env::var("WISPR_BYTE_DATA_DIR") {
+        let custom_override = std::env::var("SAY_IT_DATA_DIR")
+            .ok()
+            .or_else(|| std::env::var("WISPR_BYTE_DATA_DIR").ok());
+        let using_default_local = custom_override.is_none();
+        let root = if let Some(override_dir) = custom_override {
             PathBuf::from(override_dir)
         } else if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            PathBuf::from(local).join("WisprByte")
+            PathBuf::from(local).join("SayIt")
         } else {
-            PathBuf::from(".").join("WisprByteData")
+            PathBuf::from(".").join("SayItData")
         };
 
         let data_dir = root.join("data");
@@ -86,6 +90,28 @@ impl AppPaths {
         let _ = std::fs::create_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&logs_dir);
         let _ = std::fs::create_dir_all(&models_dir);
+
+        // One-time non-destructive migration of existing WisprByte encrypted vault -> SayIt
+        if using_default_local && !data_dir.join("config.bin").exists() {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let legacy_data = PathBuf::from(local).join("WisprByte").join("data");
+                if legacy_data.join("vault.key").exists() {
+                    if let Ok(entries) = std::fs::read_dir(&legacy_data) {
+                        for ent in entries.flatten() {
+                            let src = ent.path();
+                            if src.is_file() {
+                                if let Some(name) = src.file_name() {
+                                    let dst = data_dir.join(name);
+                                    if !dst.exists() {
+                                        let _ = std::fs::copy(&src, &dst);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         Self {
             root,

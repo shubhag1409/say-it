@@ -95,7 +95,7 @@ impl OverlayPill {
 
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let cls = HSTRING::from("WisprByteOverlayPillClass");
+            let cls = HSTRING::from("SayItOverlayPillClass");
             let cursor_arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -110,7 +110,7 @@ impl OverlayPill {
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 &cls,
-                &HSTRING::from("Wispr Byte Pill"),
+                &HSTRING::from("Say it Pill"),
                 WS_POPUP,
                 0,
                 0,

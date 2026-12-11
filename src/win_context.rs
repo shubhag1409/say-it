@@ -242,7 +242,8 @@ pub fn read_focused_element_text(max_chars: i32) -> Option<(String, String)> {
 }
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "WisprByte";
+const RUN_VALUE: &str = "SayIt";
+const LEGACY_RUN_VALUE: &str = "WisprByte";
 
 pub fn is_startup_enabled() -> bool {
     unsafe {
@@ -267,10 +268,12 @@ pub fn set_startup_enabled(enabled: bool) -> bool {
             return false;
         }
         let val = HSTRING::from(RUN_VALUE);
+        let legacy_val = HSTRING::from(LEGACY_RUN_VALUE);
+        let _ = RegDeleteValueW(hkey, &legacy_val);
         let ok = if enabled {
             let exe = std::env::current_exe()
                 .map(|p| format!("\"{}\"", p.display()))
-                .unwrap_or_else(|_| "\"C:\\Users\\shubh\\projects\\wispr-byte\\Wispr Byte.exe\"".to_string());
+                .unwrap_or_else(|_| "\"C:\\Users\\shubh\\projects\\wispr-byte\\Say it.exe\"".to_string());
             let mut wide: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_slice = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             let res = RegSetValueExW(hkey, &val, 0, REG_SZ, Some(byte_slice)).is_ok();

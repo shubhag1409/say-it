@@ -47,7 +47,7 @@ impl TrayIcon {
                 hIcon: icon,
                 ..Default::default()
             };
-            write_tip(&mut nid.szTip, "Wispr Byte — Hold Ctrl + Alt to dictate");
+            write_tip(&mut nid.szTip, "Say it — Hold Ctrl + Alt to dictate");
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
             Self {
@@ -70,7 +70,7 @@ impl TrayIcon {
                 uFlags: NIF_TIP,
                 ..Default::default()
             };
-            let full = format!("Wispr Byte — {status}");
+            let full = format!("Say it — {status}");
             write_tip(&mut nid.szTip, &full);
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -81,17 +81,17 @@ impl TrayIcon {
             .status
             .lock()
             .map(|s| s.clone())
-            .unwrap_or_else(|_| "Wispr Byte".to_string());
+            .unwrap_or_else(|_| "Say it".to_string());
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
             let st_txt = HSTRING::from(status_copy.as_str());
-            let open_txt = HSTRING::from("Open Wispr Byte Dashboard");
+            let open_txt = HSTRING::from("Open Say it Dashboard");
             let pill_txt = HSTRING::from("Show Mini Pill When Idle");
             let boot_txt = HSTRING::from("Run Automatically at Startup");
             let reload_txt = HSTRING::from("Reload Speech Model");
-            let quit_txt = HSTRING::from("Quit Wispr Byte");
+            let quit_txt = HSTRING::from("Quit Say it");
 
             let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_GRAYED | MF_STRING, IDM_STATUS as usize, &st_txt);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

@@ -1,11 +1,11 @@
-# Wispr Byte
+# Say it
 
 > **Local-first, ultra-lightweight, self-adapting voice dictation for Windows built in pure native Rust.**  
 > Powered by **Moonshine AI** (`medium_streaming`), embedded **RNNoise** (`nnnoiseless`), **14x Hangover AGC**, **Encrypted Binary SSD Storage**, and an **SSD-backed Contextual Bandit RL engine** — packaged in a single native `~2.2 MB` Windows executable (`0` Python processes).
 
 > [!TIP]
-> **Just want to use Wispr Byte without installing Rust?**  
-> Download **`Wispr-Byte-v0.2.0-win64.zip`** from **[Releases](../../releases)**, extract the folder (`Wispr Byte.exe`, `moonshine.dll`, `onnxruntime.dll`), and double-click **`Wispr Byte.exe`**.
+> **Just want to use Say it without installing Rust?**  
+> Download **`Say-it-v0.2.0-win64.zip`** from **[Releases](../../releases)**, extract all 3 files (`Say it.exe`, `moonshine.dll`, `onnxruntime.dll`), and double-click **`Say it.exe`**.
 
 ---
 
@@ -13,7 +13,7 @@
 
 ```text
 +--------------------------------------------------------------------------------------------------+
-|                                 WISPR BYTE (Single Native Process)                               |
+|                                   SAY IT (Single Native Process)                                 |
 +--------------------------------------------------------------------------------------------------+
 |  1. Global Hotkey Hook     |  WH_KEYBOARD_LL (Ctrl+Alt hold / Ctrl+Alt+Shift hands-free toggle)  |
 |  2. Smart Audio Capture    |  WASAPI multi-channel -> Auto Bluetooth/Headset -> Laptop Failover  |
@@ -56,7 +56,7 @@ flowchart LR
 | **Floating Status Pill** | Minimalist layered GDI+ bottom capsule (`56x16`) expands (`104x36`) with live audio bars, flashes **`"Connecting on Bluetooth headphone or earbuds..."`** while Bluetooth wakes, animates a spinner (`124x36`) while transcribing, and returns cleanly to idle. |
 | **Low & Whisper Voice Accuracy** | Embedded **RNNoise** (`nnnoiseless`) strips fan hum & room noise at `48 kHz` before **anti-aliased `3:1` decimation** and **14x Hangover AGC** (`600 ms` sample-accurate hangover, `vad_threshold = 0.22`) plus a non-streaming quiet fallback pass. |
 | **Auto Bluetooth / Headset Mic** | Default **`Auto (Prefer Bluetooth / Headset Mic)`** prioritizes connected Bluetooth earbuds/headphones first, then wired headsets, then built-in laptop array mics — with automatic mid-dictation failover if Bluetooth disconnects. |
-| **Self-Learning Dictionary** | Edit any injected word right in your text box (`"plea"` → `"PLIEEEEEL"`), and Wispr Byte captures it via Windows UI Automation + LCS word diff, teaching both exact & phonetic rules (`phonetic_code` + `normalized_levenshtein`) per-app and globally. |
+| **Self-Learning Dictionary** | Edit any injected word right in your text box (`"plea"` → `"PLIEEEEEL"`), and Say it captures it via Windows UI Automation + LCS word diff, teaching both exact & phonetic rules (`phonetic_code` + `normalized_levenshtein`) per-app and globally. |
 | **SSD Contextual Bandit RL** | Every accepted (`+1`), repaired (`+2`), reverted (`-2`), or `Ctrl+Z` aborted (`-1.5`) dictation updates `policy.bin` on SSD so unwanted fuzzy fixes, stem guesses, or point splits suppress themselves per app automatically. |
 | **Smart Cleanup & Formatting** | Removes hesitation fillers (`um`, `uh`, `erm`) and stutters, inserts punctuation & `?` on questions, recognizes spoken cues (`new line`, `comma`), and converts spoken lists (`Point one... Point two...`, `First... Second...`) cleanly. |
 
@@ -65,20 +65,19 @@ flowchart LR
 ## Project File Structure
 
 ```text
-wispr-byte\
-├── Wispr Byte.exe                 # Compiled Rust release executable (not committed to git)
+├── Say it.exe                     # Compiled Rust release executable (distributed via Releases)
 ├── moonshine.dll / onnxruntime.dll# Native Moonshine C-ABI & ONNX Runtime v1.23 DLLs
 ├── Cargo.toml / Cargo.lock        # Rust crates & LTO release config
 ├── build.rs                       # Compiles Windows .rc resource & links -mwindows
 ├── assets\
-│   ├── wispr_byte.ico             # App / tray / shortcut icon
+│   ├── wispr_byte.ico             # App / tray / shortcut logo
 │   ├── beckett.wav                # Standard speech test audio
 │   └── two_cities.wav             # Low-volume noisy speech verification clip
 ├── launcher\
-│   └── wispr_byte.rc              # Windows executable icon & metadata
+│   └── wispr_byte.rc              # Windows executable icon & "Say it" version metadata
 └── src\
     ├── main.rs                    # Single-instance IPC, controller loop, pipeline, WS trim
-    ├── config.rs                  # AppConfig defaults & %LOCALAPPDATA%\WisprByte paths
+    ├── config.rs                  # AppConfig defaults & %LOCALAPPDATA%\SayIt paths
     ├── audio_dsp.rs               # WASAPI capture, BT/headset priority, RNNoise, 14x AGC
     ├── moonshine.rs               # C-ABI FFI bindings & WinHTTP HTTPS model downloader
     ├── bandit_rl.rs               # Contextual Bandit RL arms, priors, reward/penalty evaluator
@@ -100,10 +99,10 @@ wispr-byte\
 
 ---
 
-## Encrypted Runtime SSD Storage (`%LOCALAPPDATA%\WisprByte\`)
+## Encrypted Runtime SSD Storage (`%LOCALAPPDATA%\SayIt\`)
 
 ```text
-%LOCALAPPDATA%\WisprByte\
+%LOCALAPPDATA%\SayIt\
 ├── data\
 │   ├── vault.key          # Windows DPAPI-protected 256-bit master key
 │   ├── config.bin         # Active user settings
@@ -113,11 +112,11 @@ wispr-byte\
 │   ├── ngrams.bin         # Bounded user vocabulary & bigrams (max 4,000)
 │   └── policy.bin         # Bounded Contextual Bandit RL weights & mic gain bias (max 512)
 ├── logs\
-│   └── wispr_byte.log     # Startup & model readiness log
+│   └── say_it.log         # Startup & model readiness log
 └── models\                # Downloaded / local Moonshine ONNX weights
 ```
 
-All `.bin` records use a custom `"WB01"` binary frame (`4B magic + 16B nonce + 4B CRC32 + 4B length + SHA-256 CTR encrypted bincode`).
+All `.bin` records use a custom `"WB01"` binary frame (`4B magic + 16B nonce + 4B CRC32 + 4B length + SHA-256 CTR encrypted bincode`). Existing `%LOCALAPPDATA%\WisprByte\data\` files migrate automatically on first launch.
 
 ---
 
@@ -132,14 +131,14 @@ All `.bin` records use a custom `"WB01"` binary frame (`4B magic + 16B nonce + 4
 
 ## Quick Start (Prebuilt Release)
 
-1. Download **`Wispr-Byte-v0.2.0-win64.zip`** from **[Releases](../../releases)** and extract all 3 files (`Wispr Byte.exe`, `moonshine.dll`, `onnxruntime.dll`) into the same folder.
-2. Double-click **`Wispr Byte.exe`**.
-   - On first launch while online, Moonshine `medium-streaming-en` (`~257 MB`) automatically downloads once into `%LOCALAPPDATA%\WisprByte\models\`.
+1. Download **`Say-it-v0.2.0-win64.zip`** from **[Releases](../../releases)** and extract all 3 files (`Say it.exe`, `moonshine.dll`, `onnxruntime.dll`) into the same folder.
+2. Double-click **`Say it.exe`**.
+   - On first launch while online, Moonshine `medium-streaming-en` (`~257 MB`) automatically downloads once into `%LOCALAPPDATA%\SayIt\models\`.
    - Click the **bottom pill** or **System Tray icon** anytime to open the Settings & Dictionary Dashboard.
 
 > [!NOTE]
 > **Transferring 100% Offline to Another Laptop (Zero Downloads Required):**  
-> Copy `Wispr Byte.exe`, `moonshine.dll`, and `onnxruntime.dll` to any folder on the destination Windows 10/11 PC, and copy your cached `medium-streaming-en\` model folder into `%LOCALAPPDATA%\WisprByte\models\medium-streaming-en\`. Ensure **Microsoft Visual C++ 2015–2022 Redistributable (x64)** (`VCRUNTIME140.dll` / `MSVCP140.dll`, required by `onnxruntime.dll` & `moonshine.dll`) is present on Windows.
+> Copy `Say it.exe`, `moonshine.dll`, and `onnxruntime.dll` to any folder on the destination Windows 10/11 PC, and place the `medium-streaming-en\` model folder inside `<folder>\models\medium-streaming-en\` right beside `Say it.exe` (or inside `%LOCALAPPDATA%\SayIt\models\medium-streaming-en\`). Ensure **Microsoft Visual C++ 2015–2022 Redistributable (x64)** (`VCRUNTIME140.dll` / `MSVCP140.dll`, required by `onnxruntime.dll` & `moonshine.dll`) is installed on Windows.
 
 ---
 
@@ -154,5 +153,5 @@ cargo test --release -- --nocapture
 
 # 3. Build optimized Windows GUI executable
 cargo build --release
-Copy-Item "target\release\wispr_byte.exe" "Wispr Byte.exe" -Force
+Copy-Item "target\release\say_it.exe" "Say it.exe" -Force
 ```

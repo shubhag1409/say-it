@@ -170,9 +170,6 @@ fn find_moonshine_dll() -> Option<PathBuf> {
     candidates.push(PathBuf::from(
         r"C:\Users\shubh\projects\wispr-byte\moonshine.dll",
     ));
-    candidates.push(PathBuf::from(
-        r"C:\Users\shubh\projects\wispr-byte\.venv\Lib\site-packages\moonshine_voice\moonshine.dll",
-    ));
     candidates.into_iter().find(|p| p.exists()).map(|p| {
         if p.is_relative() {
             std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
@@ -185,7 +182,7 @@ fn find_moonshine_dll() -> Option<PathBuf> {
 impl MoonshineLib {
     pub fn load() -> Result<Self, String> {
         let mut dll_path = find_moonshine_dll().ok_or_else(|| {
-            "moonshine.dll not found beside Wispr Byte.exe".to_string()
+            "moonshine.dll not found beside Say it.exe".to_string()
         })?;
         if dll_path.is_relative() {
             if let Ok(cwd) = std::env::current_dir() {
@@ -277,7 +274,17 @@ impl MoonshineLib {
         arch: ModelArch,
         on_progress: impl Fn(f32, &str),
     ) -> Result<PathBuf, String> {
-        // 1. Check existing moonshine_voice cache first (avoids re-downloading already cached models)
+        // 1. Check portable <exe_dir>/models/<arch> folder first (zero-copy USB support)
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let portable_models = dir.join("models").join(arch.folder_slug());
+                if let Some(found) = find_model_dir_with_files(&portable_models) {
+                    return Ok(found);
+                }
+            }
+        }
+
+        // 2. Check existing moonshine_voice cache (avoids re-downloading already cached models)
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let mv_cache = PathBuf::from(local)
                 .join("moonshine_voice")
@@ -291,7 +298,7 @@ impl MoonshineLib {
             }
         }
 
-        // 2. Check WisprByte/models/
+        // 3. Check SayIt/models/
         let local_models = paths.models_dir.join(arch.folder_slug());
         if let Some(found) = find_model_dir_with_files(&local_models) {
             return Ok(found);
@@ -402,7 +409,7 @@ fn download_https_file(url: &str, dest: &Path) -> Result<(), String> {
         .ok_or_else(|| format!("Invalid URL: {url}"))?;
 
     unsafe {
-        let agent = HSTRING::from("WisprByte/0.2");
+        let agent = HSTRING::from("SayIt/0.2");
         let h_session = WinHttpOpen(
             &agent,
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

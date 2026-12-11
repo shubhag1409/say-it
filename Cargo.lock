@@ -995,6 +995,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "say_it"
+version = "0.2.0"
+dependencies = [
+ "bincode",
+ "cpal",
+ "crc32fast",
+ "libloading",
+ "nnnoiseless",
+ "serde",
+ "serde_json",
+ "sha2",
+ "strsim 0.11.1",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1571,22 +1587,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "wispr_byte"
-version = "0.2.0"
-dependencies = [
- "bincode",
- "cpal",
- "crc32fast",
- "libloading",
- "nnnoiseless",
- "serde",
- "serde_json",
- "sha2",
- "strsim 0.11.1",
- "windows 0.58.0",
 ]
 
 [[package]]

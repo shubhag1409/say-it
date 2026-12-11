@@ -139,7 +139,7 @@ impl DashboardManager {
 
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let cls = HSTRING::from("WisprByteDashboardClass");
+            let cls = HSTRING::from("SayItDashboardClass");
             let bg_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00170F0B));
             let edit_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0022150F));
             let font = CreateFontW(
@@ -180,7 +180,7 @@ impl DashboardManager {
             });
             *DASH_CTX.lock().unwrap() = Some(Arc::clone(&ctx));
 
-            let title = HSTRING::from("Wispr Byte — Native Rust Adaptive Dictation (SSD Binary Vault)");
+            let title = HSTRING::from("Say it — Native Rust Adaptive Dictation (SSD Binary Vault)");
             let hwnd = CreateWindowExW(
                 Default::default(),
                 &cls,
@@ -456,7 +456,7 @@ unsafe fn build_controls(hwnd: HWND, ctx: &DashContext) {
     let base_lbl = WS_CHILD.0 | WS_VISIBLE.0;
     let noprefix_lbl = base_lbl | SS_NOPREFIX_FLAG;
 
-    mk_ctrl(hwnd, "STATIC", "Wispr Byte (Native Rust · Encrypted SSD Storage)", noprefix_lbl, 0, 16, 12, 540, 22, 0, f);
+    mk_ctrl(hwnd, "STATIC", "Say it (Native Rust · Encrypted SSD Storage)", noprefix_lbl, 0, 16, 12, 540, 22, 0, f);
     mk_ctrl(hwnd, "STATIC", "Loading stats from encrypted SSD...", noprefix_lbl, 0, 16, 36, 950, 20, IDC_STATS_LBL, f);
 
     // Sandbox

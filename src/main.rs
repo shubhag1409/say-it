@@ -61,8 +61,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
-const CTRL_WINDOW_CLASS: &str = "WisprByteHiddenControllerClass";
-const CTRL_WINDOW_TITLE: &str = "WisprByteControllerWindow";
+const CTRL_WINDOW_CLASS: &str = "SayItHiddenControllerClass";
+const CTRL_WINDOW_TITLE: &str = "SayItControllerWindow";
 
 static MOONSHINE_LIB: OnceLock<Result<MoonshineLib, String>> = OnceLock::new();
 
@@ -125,7 +125,7 @@ fn clone_keyboard(st: &ControllerState) -> Option<Arc<GlobalKeyboardManager>> {
 }
 
 fn log_line(paths: &AppPaths, msg: &str) {
-    let log_path = paths.logs_dir.join("wispr_byte.log");
+    let log_path = paths.logs_dir.join("say_it.log");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
         let secs = binary_store::now_unix_secs() as u64;
         let _ = writeln!(f, "[{secs}] {msg}");
@@ -768,7 +768,7 @@ fn main() {
     }
 
     unsafe {
-        let mname = HSTRING::from("Local\\WisprByteSingleInstanceMutex");
+        let mname = HSTRING::from("Local\\SayItSingleInstanceMutex");
         let _mutex = CreateMutexW(None, false, &mname);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let cmd = match forced_hotkey {
@@ -897,7 +897,7 @@ fn main() {
 
     log_line(
         &paths,
-        &format!("Wispr Byte Rust started (hotkey={}, model={})", cfg.hotkey_mode, cfg.model_arch),
+        &format!("Say it Rust started (hotkey={}, model={})", cfg.hotkey_mode, cfg.model_arch),
     );
 
     if open_dash {

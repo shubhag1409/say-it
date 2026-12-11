@@ -416,8 +416,8 @@ fn test_dashboard_nonblocking_reentrancy_and_tray() {
 
     // Pump async WM_APP_DASH_DATA / WM_APP_MICS_READY + WM_CTLCOLOR* messages on same UI thread
     unsafe {
-        let cls = windows::core::HSTRING::from("WisprByteDashboardClass");
-        let title = windows::core::HSTRING::from("Wispr Byte — Native Rust Adaptive Dictation (SSD Binary Vault)");
+        let cls = windows::core::HSTRING::from("SayItDashboardClass");
+        let title = windows::core::HSTRING::from("Say it — Native Rust Adaptive Dictation (SSD Binary Vault)");
         let hwnd = FindWindowW(&cls, &title).unwrap_or_default();
         assert!(!hwnd.0.is_null(), "dashboard HWND should exist");
 
