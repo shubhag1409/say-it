@@ -1,0 +1,20 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Compiled binaries & runtime DLLs (distributed via GitHub Releases)
+*.exe
+*.dll
+*.lib
+*.pdb
+*.res
+*.o
+
+# Release bundles
+*.zip
+
+# Local user / OS / IDE artifacts
+WisprByteData/
+.DS_Store
+Thumbs.db
+desktop.ini

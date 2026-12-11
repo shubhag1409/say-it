@@ -1,0 +1,97 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const APP_NAME: &str = "Wispr Byte";
+pub const GLOBAL_APP_ID: &str = "__global__";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub language: String,
+    pub model_arch: String, // medium_streaming | small_streaming | tiny_streaming | base | tiny
+    pub input_device_name: Option<String>,
+    pub vad_threshold: f32,
+    pub vad_max_segment_duration: f32,
+    pub keyterm_boost: f32,
+    pub hotkey_mode: String, // ctrl_alt | ctrl_win | ctrl_space | right_alt | f8
+    pub suppress_start_menu: bool,
+    pub hands_free_hotkey_enabled: bool,
+    pub slow_speech_mode: bool,
+    pub word_prediction_enabled: bool,
+    pub live_preview_enabled: bool,
+    pub auto_learn_corrections: bool,
+    pub correction_watch_seconds: f32,
+    pub per_app_adaptation: bool,
+    pub smart_punctuation: bool,
+    pub remove_fillers: bool,
+    pub paste_injection_threshold_chars: usize,
+    pub restore_clipboard: bool,
+    pub append_trailing_space: bool,
+    pub show_overlay_when_idle: bool,
+    pub run_at_startup: bool,
+    pub sound_feedback: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            language: "en".to_string(),
+            model_arch: "medium_streaming".to_string(),
+            input_device_name: None,
+            vad_threshold: 0.22,
+            vad_max_segment_duration: 30.0,
+            keyterm_boost: 2.5,
+            hotkey_mode: "ctrl_alt".to_string(),
+            suppress_start_menu: true,
+            hands_free_hotkey_enabled: true,
+            slow_speech_mode: true,
+            word_prediction_enabled: true,
+            live_preview_enabled: false,
+            auto_learn_corrections: true,
+            correction_watch_seconds: 22.0,
+            per_app_adaptation: true,
+            smart_punctuation: true,
+            remove_fillers: true,
+            paste_injection_threshold_chars: 12,
+            restore_clipboard: true,
+            append_trailing_space: false,
+            show_overlay_when_idle: true,
+            run_at_startup: false,
+            sound_feedback: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub root: PathBuf,
+    pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub models_dir: PathBuf,
+}
+
+impl AppPaths {
+    pub fn ensure() -> Self {
+        let root = if let Ok(override_dir) = std::env::var("WISPR_BYTE_DATA_DIR") {
+            PathBuf::from(override_dir)
+        } else if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            PathBuf::from(local).join("WisprByte")
+        } else {
+            PathBuf::from(".").join("WisprByteData")
+        };
+
+        let data_dir = root.join("data");
+        let logs_dir = root.join("logs");
+        let models_dir = root.join("models");
+
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let _ = std::fs::create_dir_all(&models_dir);
+
+        Self {
+            root,
+            data_dir,
+            logs_dir,
+            models_dir,
+        }
+    }
+}
