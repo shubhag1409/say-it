@@ -2,12 +2,14 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, ToUnicode, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    GetAsyncKeyState, SendInput, ToUnicode, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
@@ -51,6 +53,9 @@ fn is_shift(vk: u16) -> bool {
 }
 fn is_alt(vk: u16) -> bool {
     matches!(vk, VK_MENU | VK_LMENU | VK_RMENU)
+}
+fn is_hands_free_key(vk: u16) -> bool {
+    is_ctrl(vk) || is_alt(vk) || is_shift(vk)
 }
 pub fn is_modifier(vk: u16) -> bool {
     is_ctrl(vk) || is_win(vk) || is_shift(vk) || is_alt(vk)
@@ -105,6 +110,7 @@ pub struct HotkeyStateMachine {
     pub hands_free_active: bool,
     pub win_used_for_ptt: bool,
     pub alt_used_for_ptt: bool,
+    last_suppress_at: Option<Instant>,
 }
 
 impl HotkeyStateMachine {
@@ -118,6 +124,7 @@ impl HotkeyStateMachine {
             hands_free_active: false,
             win_used_for_ptt: false,
             alt_used_for_ptt: false,
+            last_suppress_at: None,
         }
     }
 
@@ -130,6 +137,7 @@ impl HotkeyStateMachine {
         self.hands_free_active = false;
         self.win_used_for_ptt = false;
         self.alt_used_for_ptt = false;
+        self.last_suppress_at = None;
     }
 
     fn has_ctrl(&self) -> bool {
@@ -145,6 +153,66 @@ impl HotkeyStateMachine {
         self.pressed_vks.iter().any(|&v| is_alt(v))
     }
 
+    /// Hands-Free recording strictly requires Control + Alt + Shift (without Win), never Control + Shift alone.
+    fn is_hands_free_chord(&self) -> bool {
+        self.has_ctrl() && self.has_alt() && self.has_shift() && !self.has_win()
+    }
+
+    /// Reconcile `pressed_vks` with Win32 `GetAsyncKeyState` so missed KEYUP events
+    /// (e.g. UAC prompts, Task Manager, Win+L lock, elevated focus changes) never leave
+    /// phantom Ctrl/Alt/Shift/Win modifiers stuck in the hook state machine.
+    pub fn reconcile_modifiers_from_os(&mut self, current_vk: u16) -> bool {
+        const MOD_VKS: [u16; 13] = [
+            VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
+            VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+            VK_MENU, VK_LMENU, VK_RMENU,
+            VK_LWIN, VK_RWIN,
+            VK_SPACE, VK_F8,
+        ];
+        let grace_active = self
+            .last_suppress_at
+            .map(|t| t.elapsed().as_millis() < 800)
+            .unwrap_or(false);
+        let mut stale_unsuppressed = false;
+
+        for mv in MOD_VKS {
+            if mv == current_vk || !self.pressed_vks.contains(&mv) {
+                continue;
+            }
+            // Suppressed keys do not reliably update GetAsyncKeyState; keep them exempt
+            // while PTT is held or during the brief 800ms release window.
+            if self.suppressed_vks.contains(&mv) && (self.ptt_active || grace_active) {
+                continue;
+            }
+            let os_down = unsafe { (GetAsyncKeyState(mv as i32) as u16 & 0x8000) != 0 };
+            if !os_down {
+                self.pressed_vks.remove(&mv);
+                if !self.suppressed_vks.remove(&mv) {
+                    stale_unsuppressed = true;
+                }
+                if is_win(mv) {
+                    self.win_used_for_ptt = false;
+                }
+                if is_alt(mv) {
+                    self.alt_used_for_ptt = false;
+                }
+            }
+        }
+
+        if stale_unsuppressed && !self.ptt_active && !self.hands_free_active {
+            self.suppressed_vks.clear();
+        }
+
+        if self.ptt_active && !self.is_ptt_chord_down() {
+            self.ptt_active = false;
+            self.suppressed_vks.clear();
+            self.win_used_for_ptt = false;
+            self.alt_used_for_ptt = false;
+            return true;
+        }
+        false
+    }
+
     fn is_ptt_chord_down(&self) -> bool {
         match self.mode.as_str() {
             "ctrl_alt" => self.has_ctrl() && self.has_alt() && !self.has_win(),
@@ -152,7 +220,7 @@ impl HotkeyStateMachine {
             "ctrl_space" => self.has_ctrl() && self.pressed_vks.contains(&VK_SPACE) && !self.has_win(),
             "right_alt" => self.pressed_vks.contains(&VK_RMENU),
             "f8" => self.pressed_vks.contains(&VK_F8),
-            _ => self.has_ctrl() && self.has_alt(),
+            _ => self.has_ctrl() && self.has_alt() && !self.has_win(),
         }
     }
 
@@ -162,19 +230,22 @@ impl HotkeyStateMachine {
         if is_down {
             let was_new = self.pressed_vks.insert(vk);
 
-            let hf_chord = (self.mode == "ctrl_alt" && self.has_ctrl() && self.has_alt())
-                || (self.mode != "ctrl_alt" && self.has_ctrl() && self.has_win());
-            if self.hands_free_enabled && was_new && is_shift(vk) && hf_chord {
+            // Hands-Free strictly requires Control + Alt + Shift (without Win) in ANY key press order.
+            if self.hands_free_enabled
+                && was_new
+                && is_hands_free_key(vk)
+                && self.is_hands_free_chord()
+            {
                 self.hands_free_active = !self.hands_free_active;
                 self.ptt_active = false;
-                if self.has_win() {
-                    self.win_used_for_ptt = true;
-                }
-                if self.has_alt() {
-                    self.alt_used_for_ptt = true;
-                }
+                self.alt_used_for_ptt = true;
                 act.toggle_hands_free = true;
                 act.mask_win = true;
+                if is_alt(vk) {
+                    self.suppressed_vks.insert(vk);
+                    self.last_suppress_at = Some(Instant::now());
+                    act.suppress = true;
+                }
                 return act;
             }
 
@@ -199,6 +270,7 @@ impl HotkeyStateMachine {
                     act.mask_win = true;
                     if is_alt(vk) {
                         self.suppressed_vks.insert(vk);
+                        self.last_suppress_at = Some(Instant::now());
                         act.suppress = true;
                     }
                 } else if self.mode == "ctrl_win" {
@@ -206,18 +278,20 @@ impl HotkeyStateMachine {
                     act.mask_win = true;
                     if is_win(vk) {
                         self.suppressed_vks.insert(vk);
+                        self.last_suppress_at = Some(Instant::now());
                         act.suppress = true;
                     }
                 } else if (self.mode == "ctrl_space" && vk == VK_SPACE)
                     || (self.mode == "f8" && vk == VK_F8)
                 {
                     self.suppressed_vks.insert(vk);
+                    self.last_suppress_at = Some(Instant::now());
                     act.suppress = true;
                 }
                 return act;
             }
 
-            if self.ptt_active && self.suppressed_vks.contains(&vk) {
+            if (self.ptt_active || self.hands_free_active) && self.suppressed_vks.contains(&vk) {
                 act.suppress = true;
             }
 
@@ -278,7 +352,7 @@ struct HookRuntime {
     state: Mutex<HotkeyStateMachine>,
     observe_edits: AtomicBool,
     suppress_start_menu: AtomicBool,
-    callback: Arc<dyn Fn(HotkeySignal) + Send + Sync>,
+    signal_tx: mpsc::Sender<HotkeySignal>,
 }
 
 static HOOK_RUNTIME: Mutex<Option<Arc<HookRuntime>>> = Mutex::new(None);
@@ -301,30 +375,33 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
 
         if !is_injected && (is_down || is_up) {
             if let Some(rt) = HOOK_RUNTIME.lock().ok().and_then(|g| g.clone()) {
-                let (act, ptt_now, ctrl_down, alt_down, shift_down) = {
+                let (stale_stop_ptt, act, ptt_now, hf_now, ctrl_down, alt_down, shift_down) = {
                     let mut sm = rt.state.lock().unwrap();
+                    let stale_stop = sm.reconcile_modifiers_from_os(vk);
                     let a = sm.process_key(vk, is_down);
                     let ptt = sm.ptt_active;
+                    let hf = sm.hands_free_active;
                     let c = sm.has_ctrl();
                     let al = sm.has_alt();
                     let sh = sm.has_shift();
-                    (a, ptt, c, al, sh)
+                    (stale_stop, a, ptt, hf, c, al, sh)
                 };
 
+                if stale_stop_ptt {
+                    let _ = rt.signal_tx.send(HotkeySignal::StopPtt);
+                }
                 if act.mask_win && rt.suppress_start_menu.load(Ordering::Relaxed) {
                     thread::spawn(send_mask_key);
                 }
 
-                let cb = Arc::clone(&rt.callback);
                 if act.start_ptt {
-                    thread::spawn(move || cb(HotkeySignal::StartPtt));
+                    let _ = rt.signal_tx.send(HotkeySignal::StartPtt);
                 } else if act.stop_ptt {
-                    thread::spawn(move || cb(HotkeySignal::StopPtt));
+                    let _ = rt.signal_tx.send(HotkeySignal::StopPtt);
                 } else if act.cancel_ptt {
-                    thread::spawn(move || cb(HotkeySignal::CancelPtt));
+                    let _ = rt.signal_tx.send(HotkeySignal::CancelPtt);
                 } else if act.toggle_hands_free {
-                    let active = rt.state.lock().unwrap().hands_free_active;
-                    thread::spawn(move || cb(HotkeySignal::ToggleHandsFree(active)));
+                    let _ = rt.signal_tx.send(HotkeySignal::ToggleHandsFree(hf_now));
                 } else if rt.observe_edits.load(Ordering::Relaxed)
                     && is_down
                     && !ptt_now
@@ -340,7 +417,7 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                         ctrl: ctrl_down,
                         ch,
                     };
-                    thread::spawn(move || cb(HotkeySignal::UserKey(ev)));
+                    let _ = rt.signal_tx.send(HotkeySignal::UserKey(ev));
                 }
 
                 if act.suppress {
@@ -389,11 +466,18 @@ impl GlobalKeyboardManager {
         suppress_start_menu: bool,
         callback: impl Fn(HotkeySignal) + Send + Sync + 'static,
     ) -> Self {
+        let (signal_tx, signal_rx) = mpsc::channel::<HotkeySignal>();
+        thread::spawn(move || {
+            while let Ok(sig) = signal_rx.recv() {
+                callback(sig);
+            }
+        });
+
         let rt = Arc::new(HookRuntime {
             state: Mutex::new(HotkeyStateMachine::new(mode, hands_free_enabled)),
             observe_edits: AtomicBool::new(false),
             suppress_start_menu: AtomicBool::new(suppress_start_menu),
-            callback: Arc::new(callback),
+            signal_tx,
         });
         *HOOK_RUNTIME.lock().unwrap() = Some(Arc::clone(&rt));
 

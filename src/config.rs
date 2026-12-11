@@ -55,7 +55,7 @@ impl Default for AppConfig {
             restore_clipboard: true,
             append_trailing_space: false,
             show_overlay_when_idle: true,
-            run_at_startup: false,
+            run_at_startup: true,
             sound_feedback: true,
         }
     }

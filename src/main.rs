@@ -95,8 +95,9 @@ struct ControllerState {
     transcriber: Mutex<Option<Arc<MoonshineTranscriber>>>,
     model_loading: AtomicBool,
     is_recording: AtomicBool,
+    hands_free_mode: AtomicBool,
     active_ctx: Mutex<Option<ActiveWindowContext>>,
-    stream_worker_stop: Arc<AtomicBool>,
+    stream_worker_stop: Mutex<Arc<AtomicBool>>,
     stream_thread: Mutex<Option<thread::JoinHandle<(String, bool, bool, String)>>>,
     pill: OverlayPill,
     tray: TrayIcon,
@@ -239,7 +240,11 @@ fn has_triple_repeat(s: &str) -> bool {
 }
 
 fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
+    st.hands_free_mode.store(hands_free, Ordering::SeqCst);
     if st.is_recording.swap(true, Ordering::SeqCst) {
+        if hands_free {
+            post_pill(&st, PillUiEvent::ShowListening { hands_free: true });
+        }
         return;
     }
     let tr_opt = st.transcriber.lock().unwrap().clone();
@@ -280,8 +285,8 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
     }
     apply_app_keyterms(&tr, &st.store, &ctx.ui_id);
 
-    st.stream_worker_stop.store(false, Ordering::SeqCst);
-    let stop_flag = Arc::clone(&st.stream_worker_stop);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    *st.stream_worker_stop.lock().unwrap() = Arc::clone(&stop_flag);
     let mut initial_cal = st
         .mic_cal_map
         .lock()
@@ -306,7 +311,8 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
         loop {
             let ev = match rx.recv_timeout(std::time::Duration::from_millis(25)) {
                 Ok(e) => e,
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
@@ -327,7 +333,12 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
                                 st_worker.store.read_policy_gain_bias_for_mic(&sess_info.device_name);
                             frontend = VoiceFrontendPipeline::new(fb_cal);
                             waiting_bt_audio = false;
-                            post_pill(&st_worker, PillUiEvent::ShowListening { hands_free });
+                            post_pill(
+                                &st_worker,
+                                PillUiEvent::ShowListening {
+                                    hands_free: st_worker.hands_free_mode.load(Ordering::Relaxed),
+                                },
+                            );
                         }
                     }
                     continue;
@@ -358,7 +369,12 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
                                 st_worker.store.read_policy_gain_bias_for_mic(&sess_info.device_name);
                             frontend = VoiceFrontendPipeline::new(fb_cal);
                             waiting_bt_audio = false;
-                            post_pill(&st_worker, PillUiEvent::ShowListening { hands_free });
+                            post_pill(
+                                &st_worker,
+                                PillUiEvent::ShowListening {
+                                    hands_free: st_worker.hands_free_mode.load(Ordering::Relaxed),
+                                },
+                            );
                             continue;
                         }
                     }
@@ -368,7 +384,12 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
 
             if waiting_bt_audio {
                 waiting_bt_audio = false;
-                post_pill(&st_worker, PillUiEvent::ShowListening { hands_free });
+                post_pill(
+                    &st_worker,
+                    PillUiEvent::ShowListening {
+                        hands_free: st_worker.hands_free_mode.load(Ordering::Relaxed),
+                    },
+                );
             }
 
             let mut merged = chunk;
@@ -460,10 +481,11 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
 }
 
 fn handle_cancel_recording(st: Arc<ControllerState>) {
+    st.hands_free_mode.store(false, Ordering::SeqCst);
     if !st.is_recording.swap(false, Ordering::SeqCst) {
         return;
     }
-    st.stream_worker_stop.store(true, Ordering::SeqCst);
+    st.stream_worker_stop.lock().unwrap().store(true, Ordering::SeqCst);
     st.capture.lock().unwrap().stop(0);
     if let Some(h) = st.stream_thread.lock().unwrap().take() {
         let _ = h.join();
@@ -472,6 +494,7 @@ fn handle_cancel_recording(st: Arc<ControllerState>) {
 }
 
 fn handle_stop_recording(st: Arc<ControllerState>) {
+    st.hands_free_mode.store(false, Ordering::SeqCst);
     if !st.is_recording.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -479,7 +502,7 @@ fn handle_stop_recording(st: Arc<ControllerState>) {
     post_pill(&st, PillUiEvent::ShowProcessing);
     let t0 = Instant::now();
     st.capture.lock().unwrap().stop(120);
-    st.stream_worker_stop.store(true, Ordering::SeqCst);
+    st.stream_worker_stop.lock().unwrap().store(true, Ordering::SeqCst);
 
     let handle = st.stream_thread.lock().unwrap().take();
     let ctx = st
@@ -783,6 +806,18 @@ fn main() {
     let paths = AppPaths::ensure();
     let store = Arc::new(BinaryStore::open(paths.clone()));
     let mut cfg = store.load_config();
+    let autostart_marker = paths.data_dir.join(".autostart_v1_applied");
+    if !autostart_marker.exists() {
+        cfg.run_at_startup = true;
+        store.save_config(&cfg);
+        let _ = std::fs::write(&autostart_marker, b"1");
+    }
+    if cfg.run_at_startup {
+        let ok = set_startup_enabled(true);
+        if !ok && !is_startup_enabled() {
+            cfg.run_at_startup = false;
+        }
+    }
     if let Some(hk) = forced_hotkey {
         cfg.hotkey_mode = hk;
         cfg.show_overlay_when_idle = true;
@@ -831,8 +866,9 @@ fn main() {
         transcriber: Mutex::new(None),
         model_loading: AtomicBool::new(false),
         is_recording: AtomicBool::new(false),
+        hands_free_mode: AtomicBool::new(false),
         active_ctx: Mutex::new(None),
-        stream_worker_stop: Arc::new(AtomicBool::new(false)),
+        stream_worker_stop: Mutex::new(Arc::new(AtomicBool::new(false))),
         stream_thread: Mutex::new(None),
         pill,
         tray,

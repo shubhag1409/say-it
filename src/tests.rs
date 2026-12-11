@@ -9,7 +9,7 @@ use crate::correction_watcher::{
 };
 use crate::hotkey::{
     HotkeyStateMachine, UserKeyEvent, VK_BACK, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_RIGHT,
+    VK_LSHIFT, VK_LWIN, VK_RIGHT, VK_SPACE,
 };
 use crate::moonshine::{ModelArch, MoonshineTranscriber};
 use crate::personalizer::Personalizer;
@@ -224,6 +224,68 @@ fn test_hotkey_state_machine_ctrl_alt_and_ctrl_win() {
     assert!(sm.hands_free_active);
     let esc = sm.process_key(VK_ESCAPE, true);
     assert!(esc.cancel_ptt && !sm.hands_free_active);
+    sm.process_key(VK_LSHIFT, false);
+    sm.process_key(VK_LMENU, false);
+    sm.process_key(VK_LCONTROL, false);
+
+    // Reverse PTT order: Alt first, then Ctrl, then rapid release & restart
+    assert!(!sm.process_key(VK_LMENU, true).start_ptt);
+    assert!(sm.process_key(VK_LCONTROL, true).start_ptt);
+    assert!(sm.process_key(VK_LCONTROL, false).stop_ptt);
+    assert!(sm.process_key(VK_LCONTROL, true).start_ptt);
+    assert!(sm.process_key(VK_LMENU, false).stop_ptt);
+    sm.process_key(VK_LCONTROL, false);
+
+    // Control + Shift alone must NEVER trigger hands-free or PTT (in any hotkey mode)
+    for mode in ["ctrl_alt", "ctrl_space", "ctrl_win"] {
+        let mut sm_cs = HotkeyStateMachine::new(mode, true);
+        let a1 = sm_cs.process_key(VK_LCONTROL, true);
+        let a2 = sm_cs.process_key(VK_LSHIFT, true);
+        assert!(!a1.start_ptt && !a1.toggle_hands_free);
+        assert!(!a2.start_ptt && !a2.toggle_hands_free);
+        assert!(!sm_cs.hands_free_active && !sm_cs.ptt_active);
+        sm_cs.process_key(VK_LSHIFT, false);
+        sm_cs.process_key(VK_LCONTROL, false);
+
+        let b1 = sm_cs.process_key(VK_LSHIFT, true);
+        let b2 = sm_cs.process_key(VK_LCONTROL, true);
+        assert!(!b1.toggle_hands_free && !b2.toggle_hands_free);
+        sm_cs.process_key(VK_LCONTROL, false);
+        sm_cs.process_key(VK_LSHIFT, false);
+    }
+
+    // Control + Shift + Alt (all key orders) reliably toggles Hands-Free ON and OFF
+    for mode in ["ctrl_alt", "ctrl_space"] {
+        let mut sm_csa = HotkeyStateMachine::new(mode, true);
+        // Ctrl -> Shift -> Alt turns hands-free ON (and suppresses Alt menu activation)
+        assert!(!sm_csa.process_key(VK_LCONTROL, true).toggle_hands_free);
+        assert!(!sm_csa.process_key(VK_LSHIFT, true).toggle_hands_free);
+        let on = sm_csa.process_key(VK_LMENU, true);
+        assert!(on.toggle_hands_free && on.suppress && sm_csa.hands_free_active);
+        // Key auto-repeat while holding must not double-toggle OFF
+        assert!(!sm_csa.process_key(VK_LMENU, true).toggle_hands_free);
+        assert!(sm_csa.hands_free_active);
+        // Releasing all 3 keys keeps hands-free active without emitting StopPtt
+        assert!(!sm_csa.process_key(VK_LMENU, false).stop_ptt);
+        assert!(!sm_csa.process_key(VK_LSHIFT, false).stop_ptt);
+        assert!(!sm_csa.process_key(VK_LCONTROL, false).stop_ptt);
+        assert!(sm_csa.hands_free_active);
+
+        // Shift -> Ctrl -> Alt toggles hands-free OFF
+        sm_csa.process_key(VK_LSHIFT, true);
+        sm_csa.process_key(VK_LCONTROL, true);
+        let off = sm_csa.process_key(VK_LMENU, true);
+        assert!(off.toggle_hands_free && !sm_csa.hands_free_active);
+    }
+
+    // Default config enables Windows startup automatically
+    assert!(AppConfig::default().run_at_startup);
+
+    let mut sm_sp = HotkeyStateMachine::new("ctrl_space", true);
+    sm_sp.process_key(VK_LCONTROL, true);
+    assert!(sm_sp.process_key(VK_SPACE, true).start_ptt);
+    assert!(sm_sp.process_key(VK_SPACE, false).stop_ptt);
+    sm_sp.process_key(VK_LCONTROL, false);
 
     let mut sm2 = HotkeyStateMachine::new("ctrl_win", true);
     sm2.process_key(VK_LCONTROL, true);
