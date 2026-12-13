@@ -7,7 +7,7 @@
 use crate::bandit_rl::{
     extract_app_win_probs, make_arm_key, BanditArm, BanditOutcome, PolicyBlob, MAX_POLICY_ARMS,
 };
-use crate::config::{AppConfig, AppPaths, GLOBAL_APP_ID};
+use crate::config::{AppConfig, AppPaths, UiAppearanceConfig, GLOBAL_APP_ID};
 use crc32fast::Hasher as Crc32;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -304,6 +304,9 @@ impl BinaryStore {
 
     fn config_path(&self) -> PathBuf {
         self.paths.data_dir.join("config.bin")
+    }
+    fn appearance_path(&self) -> PathBuf {
+        self.paths.data_dir.join("appearance.bin")
     }
     fn history_path(&self) -> PathBuf {
         self.paths.data_dir.join("history.bin")
@@ -966,5 +969,48 @@ impl BinaryStore {
         }
 
         self.write_blob_fast(&path, &blob);
+    }
+
+    pub fn load_appearance(&self) -> UiAppearanceConfig {
+        let _g = self.lock.lock().unwrap();
+        self.read_blob(&self.appearance_path())
+    }
+
+    pub fn save_appearance(&self, cfg: &UiAppearanceConfig) {
+        let _g = self.lock.lock().unwrap();
+        self.write_blob(&self.appearance_path(), cfg);
+    }
+
+    pub fn delete_history(&self, id: u64) {
+        let _g = self.lock.lock().unwrap();
+        let path = self.history_path();
+        let Ok(mut f) = File::open(&path) else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        if f.read_to_end(&mut bytes).is_err() {
+            return;
+        }
+        drop(f);
+        let mut records: Vec<DictationRecord> = decode_frames(&self.key, &bytes)
+            .into_iter()
+            .filter_map(|p| bincode::deserialize::<DictationRecord>(&p).ok())
+            .filter(|r| r.id != id)
+            .collect();
+        if records.len() > MAX_HISTORY_KEEP {
+            records = records.split_off(records.len() - MAX_HISTORY_KEEP);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        if let Ok(mut out) = File::create(&tmp) {
+            for r in &records {
+                if let Ok(plain) = bincode::serialize(r) {
+                    let frame = encode_frame(&self.key, &plain);
+                    let _ = out.write_all(&frame);
+                }
+            }
+            let _ = out.sync_data();
+            drop(out);
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }

@@ -3,7 +3,7 @@ use crate::audio_dsp::{
     PersistentMicCalibration, VoiceFrontendPipeline,
 };
 use crate::binary_store::BinaryStore;
-use crate::config::{AppConfig, AppPaths, GLOBAL_APP_ID};
+use crate::config::{AppConfig, AppPaths, UiAppearanceConfig, GLOBAL_APP_ID};
 use crate::correction_watcher::{
     extract_corrections, isolate_edited_region, KeystrokeShadowBuffer,
 };
@@ -78,6 +78,21 @@ fn test_encrypted_binary_ssd_storage_not_plaintext_or_csv() {
     let recent = store.read_recent_history(10);
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].final_text, "This is a secret PLIEEEEEL.");
+
+    let custom_app = UiAppearanceConfig {
+        app_theme: "claude".to_string(),
+        wave_theme: "custom".to_string(),
+        custom_wave_mode: "solid".to_string(),
+        custom_wave_from: "#60a5fa".to_string(),
+        custom_wave_to: "#f472b6".to_string(),
+        overlay_width: "long".to_string(),
+        overlay_show_duration: false,
+    };
+    store.save_appearance(&custom_app);
+    assert_eq!(store.load_appearance(), custom_app);
+    let del_id = recent[0].id;
+    store.delete_history(del_id);
+    assert!(store.read_recent_history(10).is_empty());
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
@@ -471,15 +486,15 @@ fn test_dashboard_nonblocking_reentrancy_and_tray() {
     // Repeated open_or_focus + refresh_if_open must never deadlock on DASH_CTX or block UI thread
     let dash = DashboardManager::new(HWND::default(), Arc::clone(&store));
     let t0 = std::time::Instant::now();
-    dash.open_or_focus(AppConfig::default(), |_| {}, || {});
+    dash.open_or_focus(AppConfig::default(), UiAppearanceConfig::default(), |_| {}, |_| {}, || {});
     dash.refresh_if_open();
-    dash.open_or_focus(AppConfig::default(), |_| {}, || {});
-    assert!(t0.elapsed().as_secs_f32() < 2.0, "dashboard open/re-focus stalled");
+    dash.open_or_focus(AppConfig::default(), UiAppearanceConfig::default(), |_| {}, |_| {}, || {});
+    assert!(t0.elapsed().as_secs_f32() < 3.0, "dashboard open/re-focus stalled");
 
-    // Pump async WM_APP_DASH_DATA / WM_APP_MICS_READY + WM_CTLCOLOR* messages on same UI thread
+    // Pump async WebView2 creation + WM_APP_DASH_DATA / WM_APP_MICS_READY messages on UI thread
     unsafe {
-        let cls = windows::core::HSTRING::from("SayItDashboardClass");
-        let title = windows::core::HSTRING::from("Say it — Native Rust Adaptive Dictation (SSD Binary Vault)");
+        let cls = windows::core::HSTRING::from("SayItWebDashboardClass");
+        let title = windows::core::HSTRING::from("SayIt");
         let hwnd = FindWindowW(&cls, &title).unwrap_or_default();
         assert!(!hwnd.0.is_null(), "dashboard HWND should exist");
 

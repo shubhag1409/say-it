@@ -47,7 +47,7 @@ impl TrayIcon {
                 hIcon: icon,
                 ..Default::default()
             };
-            write_tip(&mut nid.szTip, "Say it — Hold Ctrl + Alt to dictate");
+            write_tip(&mut nid.szTip, "SayIt — Hold Ctrl + Alt to dictate");
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
             Self {
@@ -87,11 +87,11 @@ impl TrayIcon {
                 return;
             };
             let st_txt = HSTRING::from(status_copy.as_str());
-            let open_txt = HSTRING::from("Open Say it Dashboard");
+            let open_txt = HSTRING::from("Open SayIt Dashboard");
             let pill_txt = HSTRING::from("Show Mini Pill When Idle");
             let boot_txt = HSTRING::from("Run Automatically at Startup");
             let reload_txt = HSTRING::from("Reload Speech Model");
-            let quit_txt = HSTRING::from("Quit Say it");
+            let quit_txt = HSTRING::from("Quit SayIt");
 
             let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_GRAYED | MF_STRING, IDM_STATUS as usize, &st_txt);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

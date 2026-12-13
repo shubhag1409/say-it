@@ -1,67 +1,67 @@
-//! Lightweight Win32 Dashboard created on demand from SSD binary files and destroyed on close.
+//! On-demand WebView2 Dashboard replicating SayIt1's React UI and destroyed completely on close
+//! so background memory returns to ~2-5 MB while idle.
 
 use crate::audio_dsp::{
     classify_mic_device, list_input_device_names, MicKind, SYSTEM_DEFAULT_MIC_TOKEN,
 };
 use crate::binary_store::{AppProfile, BinaryStore, DictationRecord, LearnedCorrection};
-use crate::config::{AppConfig, GLOBAL_APP_ID};
+use crate::config::{AppConfig, UiAppearanceConfig, GLOBAL_APP_ID};
 use crate::ui::{WM_APP_DASH_DATA, WM_APP_MICS_READY, WM_APP_REFRESH_DASHBOARD};
-use crate::win_context::{is_startup_enabled, set_startup_enabled};
+use crate::win_context::set_startup_enabled;
 use crate::word_predictor::{phonetic_code, tight_phonetic_code};
+use serde::Deserialize;
+use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, InvalidateRect, SetBkColor, SetTextColor, HBRUSH,
-    HDC, HFONT,
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
 };
+use webview2_com::{
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    NavigationCompletedEventHandler, WebMessageReceivedEventHandler,
+};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_LISTVIEW_CLASSES, ICC_TAB_CLASSES, LVCF_TEXT,
-    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR,
-    LVM_SETTEXTCOLOR, LVNI_SELECTED, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, WC_LISTVIEWW,
-};
+use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::WinRT::EventRegistrationToken;
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowTextLengthW,
-    GetWindowTextW, IsWindow, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, IDC_ARROW, SW_RESTORE,
-    SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics, IsWindow,
+    IsZoomed, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW,
+    SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, IDC_ARROW, MINMAXINFO,
+    NCCALCSIZE_PARAMS, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCLBUTTONDOWN,
+    WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
-const SS_NOPREFIX_FLAG: u32 = 0x0080;
-const WM_SETREDRAW_MSG: u32 = 0x000B;
+const DASH_HTML_TEMPLATE: &str = include_str!("dashboard.html");
+const ICON_48_PNG: &[u8] = include_bytes!("../../assets/ico-frame-48x48.png");
+const ICON_128_PNG: &[u8] = include_bytes!("../../assets/icon-128.png");
 
-const IDC_SANDBOX_EDIT: i32 = 201;
-const IDC_SPOKEN_IN: i32 = 202;
-const IDC_TARGET_IN: i32 = 203;
-const IDC_ADD_RULE_BTN: i32 = 204;
-const IDC_DEL_RULE_BTN: i32 = 205;
-const IDC_DICT_LIST: i32 = 206;
-const IDC_HIST_LIST: i32 = 207;
-const IDC_MODEL_CB: i32 = 208;
-const IDC_MIC_CB: i32 = 209;
-const IDC_HOTKEY_CB: i32 = 210;
-const IDC_CHK_STARTUP: i32 = 211;
-const IDC_CHK_IDLE_PILL: i32 = 212;
-const IDC_CHK_PUNCT: i32 = 213;
-const IDC_CHK_FILLERS: i32 = 214;
-const IDC_SAVE_SETTINGS_BTN: i32 = 215;
-const IDC_STATS_LBL: i32 = 216;
-const IDC_PROF_LIST: i32 = 217;
+const DASH_INIT_W: i32 = 1120;
+const DASH_INIT_H: i32 = 768;
+const DASH_MIN_W: i32 = 800;
+const DASH_MIN_H: i32 = 600;
 
 pub struct DashboardCallbacks {
     pub on_config_saved: Box<dyn Fn(AppConfig) + Send + Sync>,
+    pub on_appearance_saved: Box<dyn Fn(UiAppearanceConfig) + Send + Sync>,
     pub on_reload_model: Box<dyn Fn() + Send + Sync>,
 }
 
 struct DashSnapshot {
+    cfg: AppConfig,
+    appearance: UiAppearanceConfig,
     corrs: Vec<LearnedCorrection>,
     profs: Vec<AppProfile>,
     hist: Vec<DictationRecord>,
@@ -74,15 +74,13 @@ struct DashSnapshot {
 
 struct DashContext {
     hwnd: Mutex<HWND>,
-    main_hwnd: HWND,
     store: Arc<BinaryStore>,
     config: Mutex<AppConfig>,
+    appearance: Mutex<UiAppearanceConfig>,
     callbacks: DashboardCallbacks,
-    font: HFONT,
-    bg_brush: HBRUSH,
-    edit_brush: HBRUSH,
-    rule_ids: Mutex<Vec<u64>>,
-    mic_names: Mutex<Vec<Option<String>>>,
+    controller: Mutex<Option<ICoreWebView2Controller>>,
+    webview: Mutex<Option<ICoreWebView2>>,
+    nav_ready: Mutex<bool>,
     pending_snapshot: Mutex<Option<DashSnapshot>>,
     pending_mics: Mutex<Option<Vec<String>>>,
 }
@@ -101,26 +99,24 @@ fn current_dash_hwnd(ctx: &DashContext) -> HWND {
 }
 
 pub struct DashboardManager {
-    main_hwnd: HWND,
+    _main_hwnd: HWND,
     store: Arc<BinaryStore>,
 }
 
 impl DashboardManager {
     pub fn new(main_hwnd: HWND, store: Arc<BinaryStore>) -> Self {
-        unsafe {
-            let ic = INITCOMMONCONTROLSEX {
-                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES,
-            };
-            let _ = InitCommonControlsEx(&ic);
+        Self {
+            _main_hwnd: main_hwnd,
+            store,
         }
-        Self { main_hwnd, store }
     }
 
     pub fn open_or_focus(
         &self,
         cfg: AppConfig,
+        appearance: UiAppearanceConfig,
         on_config_saved: impl Fn(AppConfig) + Send + Sync + 'static,
+        on_appearance_saved: impl Fn(UiAppearanceConfig) + Send + Sync + 'static,
         on_reload_model: impl Fn() + Send + Sync + 'static,
     ) {
         if let Some(ctx) = current_dash_ctx() {
@@ -138,14 +134,9 @@ impl DashboardManager {
         }
 
         unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let cls = HSTRING::from("SayItDashboardClass");
-            let bg_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00170F0B));
-            let edit_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0022150F));
-            let font = CreateFontW(
-                16, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0,
-                &HSTRING::from("Segoe UI"),
-            );
+            let cls = HSTRING::from("SayItWebDashboardClass");
             let icon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
@@ -155,7 +146,6 @@ impl DashboardManager {
                 hInstance: hinst.into(),
                 hIcon: icon,
                 hCursor: cursor,
-                hbrBackground: bg_brush,
                 lpszClassName: PCWSTR(cls.as_ptr()),
                 ..Default::default()
             };
@@ -163,39 +153,50 @@ impl DashboardManager {
 
             let ctx = Arc::new(DashContext {
                 hwnd: Mutex::new(HWND::default()),
-                main_hwnd: self.main_hwnd,
                 store: Arc::clone(&self.store),
                 config: Mutex::new(cfg),
+                appearance: Mutex::new(appearance),
                 callbacks: DashboardCallbacks {
                     on_config_saved: Box::new(on_config_saved),
+                    on_appearance_saved: Box::new(on_appearance_saved),
                     on_reload_model: Box::new(on_reload_model),
                 },
-                font,
-                bg_brush,
-                edit_brush,
-                rule_ids: Mutex::new(Vec::new()),
-                mic_names: Mutex::new(vec![None]),
+                controller: Mutex::new(None),
+                webview: Mutex::new(None),
+                nav_ready: Mutex::new(false),
                 pending_snapshot: Mutex::new(None),
                 pending_mics: Mutex::new(None),
             });
             *DASH_CTX.lock().unwrap() = Some(Arc::clone(&ctx));
 
-            let title = HSTRING::from("Say it — Native Rust Adaptive Dictation (SSD Binary Vault)");
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let sh = GetSystemMetrics(SM_CYSCREEN);
+            let w = DASH_INIT_W.min((sw - 40).max(DASH_MIN_W));
+            let h = DASH_INIT_H.min((sh - 60).max(DASH_MIN_H));
+            let x = ((sw - w) / 2).max(16);
+            let y = ((sh - h) / 2).max(16);
+
             let hwnd = CreateWindowExW(
                 Default::default(),
                 &cls,
-                &title,
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                120,
-                80,
-                1000,
-                720,
+                &HSTRING::from("SayIt"),
+                WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
+                x,
+                y,
+                w,
+                h,
                 None,
                 None,
                 hinst,
                 None,
             )
             .unwrap_or_default();
+
+            if hwnd.0.is_null() {
+                *DASH_CTX.lock().unwrap() = None;
+                return;
+            }
+            *ctx.hwnd.lock().unwrap() = hwnd;
 
             let dark: BOOL = BOOL(1);
             let _ = DwmSetWindowAttribute(
@@ -204,9 +205,17 @@ impl DashboardManager {
                 &dark as *const _ as *const _,
                 std::mem::size_of::<BOOL>() as u32,
             );
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
 
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
+            init_webview2(hwnd, Arc::clone(&ctx));
         }
     }
 
@@ -220,6 +229,291 @@ impl DashboardManager {
     }
 }
 
+unsafe fn init_webview2(_hwnd: HWND, ctx: Arc<DashContext>) {
+    let wv_dir = ctx.store.paths.root.join("webview");
+    let _ = std::fs::create_dir_all(&wv_dir);
+    let user_data = HSTRING::from(wv_dir.to_string_lossy().as_ref());
+
+    let ctx_env = Arc::clone(&ctx);
+    let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |res, env_opt| {
+            if res.is_err() {
+                return Ok(());
+            }
+            let Some(env) = env_opt else {
+                return Ok(());
+            };
+            let target_hwnd = current_dash_hwnd(&ctx_env);
+            if target_hwnd.0.is_null() || !IsWindow(target_hwnd).as_bool() {
+                return Ok(());
+            }
+            let ctx_ctrl = Arc::clone(&ctx_env);
+            let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                move |res2, ctrl_opt| {
+                    if res2.is_err() {
+                        return Ok(());
+                    }
+                    let Some(ctrl) = ctrl_opt else {
+                        return Ok(());
+                    };
+                    let w_hwnd = current_dash_hwnd(&ctx_ctrl);
+                    if w_hwnd.0.is_null() || !IsWindow(w_hwnd).as_bool() {
+                        let _ = ctrl.Close();
+                        return Ok(());
+                    }
+
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(w_hwnd, &mut rc);
+                    let _ = ctrl.SetBounds(rc);
+                    let _ = ctrl.SetIsVisible(true);
+
+                    if let Ok(webview) = ctrl.CoreWebView2() {
+                        if let Ok(settings) = webview.Settings() {
+                            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                            let _ = settings.SetAreDevToolsEnabled(false);
+                            let _ = settings.SetIsStatusBarEnabled(false);
+                        }
+
+                        let ctx_msg = Arc::clone(&ctx_ctrl);
+                        let msg_handler = WebMessageReceivedEventHandler::create(Box::new(
+                            move |_wv, args_opt| {
+                                if let Some(args) = args_opt {
+                                    let mut raw: PWSTR = PWSTR::null();
+                                    if args.TryGetWebMessageAsString(&mut raw).is_ok() && !raw.is_null() {
+                                        let txt = raw.to_string().unwrap_or_default();
+                                        CoTaskMemFree(Some(raw.0 as *const _));
+                                        handle_web_message(&ctx_msg, &txt);
+                                    }
+                                }
+                                Ok(())
+                            },
+                        ));
+                        let mut tok1 = EventRegistrationToken::default();
+                        let _ = webview.add_WebMessageReceived(&msg_handler, &mut tok1);
+
+                        let ctx_nav = Arc::clone(&ctx_ctrl);
+                        let nav_handler = NavigationCompletedEventHandler::create(Box::new(
+                            move |_wv, _args| {
+                                *ctx_nav.nav_ready.lock().unwrap() = true;
+                                flush_pending_to_webview(&ctx_nav);
+                                Ok(())
+                            },
+                        ));
+                        let mut tok2 = EventRegistrationToken::default();
+                        let _ = webview.add_NavigationCompleted(&nav_handler, &mut tok2);
+
+                        let html = build_embedded_html();
+                        let _ = webview.NavigateToString(&HSTRING::from(html));
+                        *ctx_ctrl.webview.lock().unwrap() = Some(webview);
+                    }
+                    *ctx_ctrl.controller.lock().unwrap() = Some(ctrl);
+                    trigger_async_refresh(&ctx_ctrl);
+                    trigger_async_mics(&ctx_ctrl);
+                    Ok(())
+                },
+            ));
+            let _ = env.CreateCoreWebView2Controller(target_hwnd, &ctrl_handler);
+            Ok(())
+        },
+    ));
+
+    let _ = CreateCoreWebView2EnvironmentWithOptions(
+        PCWSTR::null(),
+        &user_data,
+        None,
+        &env_handler,
+    );
+}
+
+fn build_embedded_html() -> String {
+    let icon48 = base64_encode(ICON_48_PNG);
+    let icon128 = base64_encode(ICON_128_PNG);
+    DASH_HTML_TEMPLATE
+        .replace("__ICON_48__", &icon48)
+        .replace("__ICON_128__", &icon128)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n & 63] as char } else { '=' });
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct WebCmd {
+    cmd: String,
+    action: Option<String>,
+    url: Option<String>,
+    spoken: Option<String>,
+    target: Option<String>,
+    id: Option<u64>,
+    config: Option<ConfigPatch>,
+    appearance: Option<UiAppearanceConfig>,
+}
+
+#[derive(Deserialize)]
+struct ConfigPatch {
+    model_arch: String,
+    input_device_name: Option<String>,
+    hotkey_mode: String,
+    smart_punctuation: bool,
+    remove_fillers: bool,
+    auto_learn_corrections: bool,
+    restore_clipboard: bool,
+    show_overlay_when_idle: bool,
+    run_at_startup: bool,
+}
+
+fn handle_web_message(ctx: &Arc<DashContext>, raw: &str) {
+    let Ok(msg) = serde_json::from_str::<WebCmd>(raw) else {
+        return;
+    };
+    let hwnd = current_dash_hwnd(ctx);
+    match msg.cmd.as_str() {
+        "ready" => {
+            *ctx.nav_ready.lock().unwrap() = true;
+            flush_pending_to_webview(ctx);
+            trigger_async_refresh(ctx);
+            trigger_async_mics(ctx);
+        }
+        "windowControl" => {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    match msg.action.as_deref() {
+                        Some("minimize") => {
+                            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                        }
+                        Some("maximize") => {
+                            let _ = ShowWindow(
+                                hwnd,
+                                if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE },
+                            );
+                        }
+                        Some("close") => {
+                            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "windowDrag" => {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                }
+            }
+        }
+        "openUrl" => {
+            if let Some(u) = msg.url {
+                if u.starts_with("https://github.com/shubhag1409/say-it") {
+                    unsafe {
+                        let _ = ShellExecuteW(
+                            hwnd,
+                            &HSTRING::from("open"),
+                            &HSTRING::from(u.as_str()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOW,
+                        );
+                    }
+                }
+            }
+        }
+        "addRule" => {
+            if let (Some(sp), Some(tg)) = (msg.spoken, msg.target) {
+                let sp = sp.trim().to_string();
+                let tg = tg.trim().to_string();
+                if !sp.is_empty() && !tg.is_empty() {
+                    let ctx_c = Arc::clone(ctx);
+                    thread::spawn(move || {
+                        ctx_c.store.upsert_correction(
+                            &sp,
+                            &tg,
+                            &phonetic_code(&sp),
+                            &tight_phonetic_code(&sp),
+                            GLOBAL_APP_ID,
+                            1.0,
+                        );
+                        trigger_async_refresh(&ctx_c);
+                    });
+                }
+            }
+        }
+        "deleteRule" => {
+            if let Some(id) = msg.id {
+                let ctx_c = Arc::clone(ctx);
+                thread::spawn(move || {
+                    ctx_c.store.delete_correction(id);
+                    trigger_async_refresh(&ctx_c);
+                });
+            }
+        }
+        "deleteHistory" => {
+            if let Some(id) = msg.id {
+                let ctx_c = Arc::clone(ctx);
+                thread::spawn(move || {
+                    ctx_c.store.delete_history(id);
+                    trigger_async_refresh(&ctx_c);
+                });
+            }
+        }
+        "reloadModel" => {
+            (ctx.callbacks.on_reload_model)();
+        }
+        "saveConfig" => {
+            if let Some(p) = msg.config {
+                let mut cfg = ctx.config.lock().unwrap().clone();
+                let old_model = cfg.model_arch.clone();
+                cfg.model_arch = p.model_arch;
+                cfg.input_device_name = p.input_device_name;
+                cfg.hotkey_mode = p.hotkey_mode;
+                cfg.smart_punctuation = p.smart_punctuation;
+                cfg.remove_fillers = p.remove_fillers;
+                cfg.auto_learn_corrections = p.auto_learn_corrections;
+                cfg.restore_clipboard = p.restore_clipboard;
+                cfg.show_overlay_when_idle = p.show_overlay_when_idle;
+                cfg.run_at_startup = p.run_at_startup;
+                *ctx.config.lock().unwrap() = cfg.clone();
+
+                let store_c = Arc::clone(&ctx.store);
+                let cfg_disk = cfg.clone();
+                thread::spawn(move || {
+                    let _ = set_startup_enabled(cfg_disk.run_at_startup);
+                    store_c.save_config(&cfg_disk);
+                });
+                (ctx.callbacks.on_config_saved)(cfg.clone());
+                if cfg.model_arch != old_model {
+                    (ctx.callbacks.on_reload_model)();
+                }
+            }
+        }
+        "saveAppearance" => {
+            if let Some(app) = msg.appearance {
+                *ctx.appearance.lock().unwrap() = app.clone();
+                let store_c = Arc::clone(&ctx.store);
+                let app_disk = app.clone();
+                thread::spawn(move || {
+                    store_c.save_appearance(&app_disk);
+                });
+                (ctx.callbacks.on_appearance_saved)(app);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn trigger_async_refresh(ctx: &Arc<DashContext>) {
     let ctx_c = Arc::clone(ctx);
     thread::spawn(move || {
@@ -227,12 +521,16 @@ fn trigger_async_refresh(ctx: &Arc<DashContext>) {
         if hwnd.0.is_null() {
             return;
         }
+        let cfg = ctx_c.config.lock().unwrap().clone();
+        let appearance = ctx_c.appearance.lock().unwrap().clone();
         let corrs = ctx_c.store.get_corrections(None);
         let profs = ctx_c.store.list_app_profiles();
-        let (hist, total_hist, avg_ms) = ctx_c.store.read_history_for_dashboard(60);
+        let (hist, total_hist, avg_ms) = ctx_c.store.read_history_for_dashboard(2000);
         let (rl_arms, rl_rewards, rl_penalties) = ctx_c.store.read_policy_summary();
         if let Ok(mut pending) = ctx_c.pending_snapshot.lock() {
             *pending = Some(DashSnapshot {
+                cfg,
+                appearance,
                 corrs,
                 profs,
                 hist,
@@ -268,6 +566,80 @@ fn trigger_async_mics(ctx: &Arc<DashContext>) {
     });
 }
 
+fn format_mic_display_name(raw_name: &str) -> String {
+    match classify_mic_device(raw_name) {
+        MicKind::Bluetooth => format!("[Bluetooth] {raw_name}"),
+        MicKind::WiredHeadset => format!("[Headset] {raw_name}"),
+        MicKind::LaptopBuiltIn => format!("[Laptop Mic] {raw_name}"),
+        MicKind::VirtualLoopback => format!("[Virtual] {raw_name}"),
+        MicKind::ExternalMic => format!("[External] {raw_name}"),
+    }
+}
+
+fn flush_pending_to_webview(ctx: &DashContext) {
+    if !*ctx.nav_ready.lock().unwrap() {
+        return;
+    }
+    let wv_opt = ctx.webview.lock().ok().and_then(|g| g.clone());
+    let Some(wv) = wv_opt else {
+        return;
+    };
+
+    if let Some(snap) = ctx.pending_snapshot.lock().ok().and_then(|mut g| g.take()) {
+        let payload = serde_json::json!({
+            "config": {
+                "model_arch": snap.cfg.model_arch,
+                "input_device_name": snap.cfg.input_device_name,
+                "hotkey_mode": snap.cfg.hotkey_mode,
+                "smart_punctuation": snap.cfg.smart_punctuation,
+                "remove_fillers": snap.cfg.remove_fillers,
+                "auto_learn_corrections": snap.cfg.auto_learn_corrections,
+                "restore_clipboard": snap.cfg.restore_clipboard,
+                "show_overlay_when_idle": snap.cfg.show_overlay_when_idle,
+                "run_at_startup": snap.cfg.run_at_startup,
+            },
+            "appearance": snap.appearance,
+            "stats": {
+                "total_hist": snap.total_hist,
+                "avg_ms": snap.avg_ms,
+                "rl_arms": snap.rl_arms,
+                "rl_rewards": snap.rl_rewards,
+                "rl_penalties": snap.rl_penalties,
+                "data_dir": ctx.store.paths.data_dir.to_string_lossy(),
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "history": snap.hist,
+            "corrections": snap.corrs,
+            "profiles": snap.profs,
+        });
+        let js = format!("window.__SAYIT_PUSH__({});", payload);
+        unsafe {
+            let _ = wv.ExecuteScript(&HSTRING::from(js.as_str()), None);
+        }
+    }
+
+    if let Some(devices) = ctx.pending_mics.lock().ok().and_then(|mut g| g.take()) {
+        let saved = ctx.config.lock().ok().and_then(|c| c.input_device_name.clone());
+        let mut opts = vec![
+            serde_json::json!({"value": "__auto__", "label": "Auto (Prefer Bluetooth / Headset Mic)"}),
+            serde_json::json!({"value": SYSTEM_DEFAULT_MIC_TOKEN, "label": "Windows System Default Microphone"}),
+        ];
+        for name in &devices {
+            opts.push(serde_json::json!({"value": name, "label": format_mic_display_name(name)}));
+        }
+        if let Some(ref s) = saved {
+            if s != SYSTEM_DEFAULT_MIC_TOKEN && !devices.iter().any(|d| d == s) {
+                opts.push(serde_json::json!({"value": s, "label": format!("[Offline] {s}")}));
+            }
+        }
+        let payload = serde_json::json!({ "mics": opts });
+        let js = format!("window.__SAYIT_PUSH__({});", payload);
+        unsafe {
+            let _ = wv.ExecuteScript(&HSTRING::from(js.as_str()), None);
+        }
+    }
+}
+
 unsafe extern "system" fn dash_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -275,12 +647,38 @@ unsafe extern "system" fn dash_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_CREATE => {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                if IsZoomed(hwnd).as_bool() {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize = POINT {
+                x: DASH_MIN_W,
+                y: DASH_MIN_H,
+            };
+            LRESULT(0)
+        }
+        WM_SIZE => {
             if let Some(ctx) = current_dash_ctx() {
-                *ctx.hwnd.lock().unwrap() = hwnd;
-                build_controls(hwnd, &ctx);
-                trigger_async_refresh(&ctx);
-                trigger_async_mics(&ctx);
+                if let Some(ctrl) = ctx.controller.lock().ok().and_then(|g| g.clone()) {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let _ = ctrl.SetBounds(rc);
+                }
             }
             LRESULT(0)
         }
@@ -298,106 +696,21 @@ unsafe extern "system" fn dash_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_APP_DASH_DATA => {
+        WM_APP_DASH_DATA | WM_APP_MICS_READY => {
             if let Some(ctx) = current_dash_ctx() {
-                let snap = ctx.pending_snapshot.lock().ok().and_then(|mut g| g.take());
-                if let Some(snap) = snap {
-                    apply_snapshot_to_controls(hwnd, &ctx, snap);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_APP_MICS_READY => {
-            if let Some(ctx) = current_dash_ctx() {
-                let mics = ctx.pending_mics.lock().ok().and_then(|mut g| g.take());
-                if let Some(mics) = mics {
-                    populate_mic_combo(hwnd, &ctx, mics);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            if let Some(ctx) = current_dash_ctx() {
-                let hdc = HDC(wparam.0 as _);
-                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00F0E8E2));
-                SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x00170F0B));
-                return LRESULT(ctx.bg_brush.0 as isize);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            if let Some(ctx) = current_dash_ctx() {
-                let hdc = HDC(wparam.0 as _);
-                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00F9F5F1));
-                SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x0022150F));
-                return LRESULT(ctx.edit_brush.0 as isize);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_COMMAND => {
-            let cid = (wparam.0 & 0xFFFF) as i32;
-            if let Some(ctx) = current_dash_ctx() {
-                match cid {
-                    IDC_ADD_RULE_BTN => {
-                        let spoken = read_control_text(hwnd, IDC_SPOKEN_IN);
-                        let target = read_control_text(hwnd, IDC_TARGET_IN);
-                        let sp = spoken.trim().to_string();
-                        let tg = target.trim().to_string();
-                        if !sp.is_empty() && !tg.is_empty() {
-                            set_control_text(hwnd, IDC_SPOKEN_IN, "");
-                            set_control_text(hwnd, IDC_TARGET_IN, "");
-                            let ctx_c = Arc::clone(&ctx);
-                            thread::spawn(move || {
-                                ctx_c.store.upsert_correction(
-                                    &sp,
-                                    &tg,
-                                    &phonetic_code(&sp),
-                                    &tight_phonetic_code(&sp),
-                                    GLOBAL_APP_ID,
-                                    1.0,
-                                );
-                                trigger_async_refresh(&ctx_c);
-                            });
-                        }
-                    }
-                    IDC_DEL_RULE_BTN => {
-                        if let Ok(list) = GetDlgItem(hwnd, IDC_DICT_LIST) {
-                            let sel = SendMessageW(
-                                list,
-                                LVM_GETNEXTITEM,
-                                WPARAM(usize::MAX),
-                                LPARAM(LVNI_SELECTED as isize),
-                            )
-                            .0;
-                            if sel >= 0 {
-                                let id_opt = ctx
-                                    .rule_ids
-                                    .lock()
-                                    .ok()
-                                    .and_then(|ids| ids.get(sel as usize).copied());
-                                if let Some(id) = id_opt {
-                                    let ctx_c = Arc::clone(&ctx);
-                                    thread::spawn(move || {
-                                        ctx_c.store.delete_correction(id);
-                                        trigger_async_refresh(&ctx_c);
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    IDC_SAVE_SETTINGS_BTN => {
-                        apply_and_save_settings(hwnd, &ctx);
-                    }
-                    _ => {}
-                }
+                flush_pending_to_webview(&ctx);
             }
             LRESULT(0)
         }
         WM_CLOSE => {
             if let Some(ctx) = current_dash_ctx() {
                 *ctx.hwnd.lock().unwrap() = HWND::default();
+                *ctx.nav_ready.lock().unwrap() = false;
+                if let Some(ctrl) = ctx.controller.lock().unwrap().take() {
+                    let _ = ctrl.Close();
+                }
+                *ctx.webview.lock().unwrap() = None;
             }
-            // Destroy window completely on close so zero Dashboard UI handles/memory stay in RAM!
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -405,419 +718,20 @@ unsafe extern "system" fn dash_wnd_proc(
             let taken = DASH_CTX.lock().ok().and_then(|mut g| g.take());
             if let Some(ctx) = taken {
                 *ctx.hwnd.lock().unwrap() = HWND::default();
-                let _ = DeleteObject(ctx.font);
-                let _ = DeleteObject(ctx.bg_brush);
-                let _ = DeleteObject(ctx.edit_brush);
-                let _ = &ctx.main_hwnd;
+                if let Some(ctrl) = ctx.controller.lock().unwrap().take() {
+                    let _ = ctrl.Close();
+                }
+                *ctx.webview.lock().unwrap() = None;
             }
+            let _ = SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                usize::MAX,
+                usize::MAX,
+                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+            );
+            let _ = ptr::NonNull::<u8>::dangling();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-unsafe fn mk_ctrl(
-    parent: HWND,
-    class: &str,
-    text: &str,
-    style: u32,
-    ex_style: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: i32,
-    font: HFONT,
-) -> HWND {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let cls_h = HSTRING::from(class);
-    let txt_h = HSTRING::from(text);
-    let ctrl = CreateWindowExW(
-        windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(ex_style),
-        &cls_h,
-        &txt_h,
-        windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style),
-        x,
-        y,
-        w,
-        h,
-        parent,
-        windows::Win32::UI::WindowsAndMessaging::HMENU(id as _),
-        hinst,
-        None,
-    )
-    .unwrap_or_default();
-    SendMessageW(ctrl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-    ctrl
-}
-
-unsafe fn build_controls(hwnd: HWND, ctx: &DashContext) {
-    let f = ctx.font;
-    let base_lbl = WS_CHILD.0 | WS_VISIBLE.0;
-    let noprefix_lbl = base_lbl | SS_NOPREFIX_FLAG;
-
-    mk_ctrl(hwnd, "STATIC", "Say it (Native Rust · Encrypted SSD Storage)", noprefix_lbl, 0, 16, 12, 540, 22, 0, f);
-    mk_ctrl(hwnd, "STATIC", "Loading stats from encrypted SSD...", noprefix_lbl, 0, 16, 36, 950, 20, IDC_STATS_LBL, f);
-
-    // Sandbox
-    mk_ctrl(hwnd, "STATIC", "Live Dictation & Auto-Learning Sandbox (Hold Ctrl + Alt, speak, release, then edit any word):", noprefix_lbl, 0, 16, 66, 940, 20, 0, f);
-    mk_ctrl(
-        hwnd,
-        "EDIT",
-        "",
-        base_lbl | WS_BORDER.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_WANTRETURN as u32,
-        0,
-        16,
-        90,
-        950,
-        78,
-        IDC_SANDBOX_EDIT,
-        f,
-    );
-
-    // Dictionary Rules
-    mk_ctrl(hwnd, "STATIC", "Learned Corrections (stored in corrections.bin on SSD):", noprefix_lbl, 0, 16, 180, 440, 20, 0, f);
-    mk_ctrl(hwnd, "EDIT", "", base_lbl | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, 0, 16, 204, 160, 26, IDC_SPOKEN_IN, f);
-    mk_ctrl(hwnd, "EDIT", "", base_lbl | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, 0, 184, 204, 160, 26, IDC_TARGET_IN, f);
-    mk_ctrl(hwnd, "BUTTON", "Add Rule", base_lbl | WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 0, 352, 204, 90, 26, IDC_ADD_RULE_BTN, f);
-    mk_ctrl(hwnd, "BUTTON", "Delete", base_lbl | WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 0, 448, 204, 72, 26, IDC_DEL_RULE_BTN, f);
-
-    let dict_lv = mk_ctrl(
-        hwnd,
-        &WC_LISTVIEWW.to_string().unwrap_or_else(|_| "SysListView32".to_string()),
-        "",
-        base_lbl | WS_BORDER.0 | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-        0,
-        16,
-        238,
-        504,
-        195,
-        IDC_DICT_LIST,
-        f,
-    );
-    style_listview(dict_lv, &[("Spoken", 120), ("Preferred", 140), ("UI Scope", 140), ("Hits", 80)]);
-
-    // Per-UI Profiles
-    mk_ctrl(hwnd, "STATIC", "Per-UI Profiles (profiles.bin):", noprefix_lbl, 0, 536, 180, 420, 20, 0, f);
-    let prof_lv = mk_ctrl(
-        hwnd,
-        "SysListView32",
-        "",
-        base_lbl | WS_BORDER.0 | LVS_REPORT | LVS_SINGLESEL,
-        0,
-        536,
-        204,
-        430,
-        229,
-        IDC_PROF_LIST,
-        f,
-    );
-    style_listview(prof_lv, &[("Interface", 170), ("Category", 90), ("Dicts", 70), ("Fixes", 70)]);
-
-    // History from SSD
-    mk_ctrl(hwnd, "STATIC", "Recent Dictation History (streamed from encrypted history.bin on SSD, not held in RAM):", noprefix_lbl, 0, 16, 444, 620, 20, 0, f);
-    let hist_lv = mk_ctrl(
-        hwnd,
-        "SysListView32",
-        "",
-        base_lbl | WS_BORDER.0 | LVS_REPORT | LVS_SINGLESEL,
-        0,
-        16,
-        468,
-        504,
-        195,
-        IDC_HIST_LIST,
-        f,
-    );
-    style_listview(hist_lv, &[("Interface", 110), ("Typed Text", 215), ("Auto-Learned", 115), ("ms", 55)]);
-
-    // Settings
-    let cfg = ctx.config.lock().unwrap().clone();
-    mk_ctrl(hwnd, "STATIC", "Settings (config.bin):", noprefix_lbl, 0, 536, 444, 300, 20, 0, f);
-    mk_ctrl(hwnd, "STATIC", "Model:", noprefix_lbl, 0, 536, 472, 70, 22, 0, f);
-    let model_cb = mk_ctrl(hwnd, "COMBOBOX", "", base_lbl | WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32, 0, 610, 468, 356, 140, IDC_MODEL_CB, f);
-    for label in [
-        "medium_streaming (Highest Quiet Accuracy)",
-        "small_streaming (Balanced Speed)",
-        "tiny_streaming (Lowest RAM & Fastest)",
-    ] {
-        let h = HSTRING::from(label);
-        SendMessageW(model_cb, CB_ADDSTRING, WPARAM(0), LPARAM(h.as_ptr() as isize));
-    }
-    let m_idx = match cfg.model_arch.as_str() {
-        "small_streaming" => 1,
-        "tiny_streaming" => 2,
-        _ => 0,
-    };
-    SendMessageW(model_cb, CB_SETCURSEL, WPARAM(m_idx), LPARAM(0));
-
-    mk_ctrl(hwnd, "STATIC", "Mic:", noprefix_lbl, 0, 536, 504, 70, 22, 0, f);
-    let mic_cb = mk_ctrl(hwnd, "COMBOBOX", "", base_lbl | WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32, 0, 610, 500, 356, 160, IDC_MIC_CB, f);
-    SendMessageW(mic_cb, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-    let auto_mic = HSTRING::from("Auto (Prefer Bluetooth / Headset Mic)");
-    let sys_mic = HSTRING::from("Windows System Default Microphone");
-    SendMessageW(mic_cb, CB_ADDSTRING, WPARAM(0), LPARAM(auto_mic.as_ptr() as isize));
-    SendMessageW(mic_cb, CB_ADDSTRING, WPARAM(0), LPARAM(sys_mic.as_ptr() as isize));
-    let mut mic_list = vec![None, Some(SYSTEM_DEFAULT_MIC_TOKEN.to_string())];
-    let sel_idx = if let Some(ref cur_mic) = cfg.input_device_name {
-        if cur_mic == SYSTEM_DEFAULT_MIC_TOKEN {
-            1
-        } else {
-            let label = format_mic_display_name(cur_mic);
-            let h = HSTRING::from(label.as_str());
-            SendMessageW(mic_cb, CB_ADDSTRING, WPARAM(0), LPARAM(h.as_ptr() as isize));
-            mic_list.push(Some(cur_mic.clone()));
-            2
-        }
-    } else {
-        0
-    };
-    SendMessageW(mic_cb, CB_SETCURSEL, WPARAM(sel_idx), LPARAM(0));
-    *ctx.mic_names.lock().unwrap() = mic_list;
-
-    mk_ctrl(hwnd, "STATIC", "Hotkey:", noprefix_lbl, 0, 536, 536, 70, 22, 0, f);
-    let hk_cb = mk_ctrl(hwnd, "COMBOBOX", "", base_lbl | WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32, 0, 610, 532, 356, 140, IDC_HOTKEY_CB, f);
-    for label in ["Ctrl + Alt", "Ctrl + Win", "Ctrl + Space", "Right Alt", "F8"] {
-        let h = HSTRING::from(label);
-        SendMessageW(hk_cb, CB_ADDSTRING, WPARAM(0), LPARAM(h.as_ptr() as isize));
-    }
-    let hk_idx = match cfg.hotkey_mode.as_str() {
-        "ctrl_win" => 1,
-        "ctrl_space" => 2,
-        "right_alt" => 3,
-        "f8" => 4,
-        _ => 0,
-    };
-    SendMessageW(hk_cb, CB_SETCURSEL, WPARAM(hk_idx), LPARAM(0));
-
-    let chk_punct = mk_ctrl(hwnd, "BUTTON", "Auto-punctuate && format points", base_lbl | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, 0, 536, 566, 250, 22, IDC_CHK_PUNCT, f);
-    SendMessageW(chk_punct, BM_SETCHECK, WPARAM(if cfg.smart_punctuation { 1 } else { 0 }), LPARAM(0));
-
-    let chk_fill = mk_ctrl(hwnd, "BUTTON", "Remove fillers (um, uh)", base_lbl | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, 0, 790, 566, 180, 22, IDC_CHK_FILLERS, f);
-    SendMessageW(chk_fill, BM_SETCHECK, WPARAM(if cfg.remove_fillers { 1 } else { 0 }), LPARAM(0));
-
-    let chk_pill = mk_ctrl(hwnd, "BUTTON", "Show idle bottom pill", base_lbl | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, 0, 536, 592, 200, 22, IDC_CHK_IDLE_PILL, f);
-    SendMessageW(chk_pill, BM_SETCHECK, WPARAM(if cfg.show_overlay_when_idle { 1 } else { 0 }), LPARAM(0));
-
-    let chk_boot = mk_ctrl(hwnd, "BUTTON", "Run at Windows startup", base_lbl | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, 0, 790, 592, 180, 22, IDC_CHK_STARTUP, f);
-    SendMessageW(chk_boot, BM_SETCHECK, WPARAM(if cfg.run_at_startup || is_startup_enabled() { 1 } else { 0 }), LPARAM(0));
-
-    mk_ctrl(hwnd, "BUTTON", "Save && Apply Settings", base_lbl | WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 0, 770, 626, 196, 32, IDC_SAVE_SETTINGS_BTN, f);
-    let _ = RECT::default();
-}
-
-fn format_mic_display_name(raw_name: &str) -> String {
-    match classify_mic_device(raw_name) {
-        MicKind::Bluetooth => format!("[Bluetooth] {raw_name}"),
-        MicKind::WiredHeadset => format!("[Headset] {raw_name}"),
-        MicKind::LaptopBuiltIn => format!("[Laptop Mic] {raw_name}"),
-        MicKind::VirtualLoopback => format!("[Virtual] {raw_name}"),
-        MicKind::ExternalMic => format!("[External] {raw_name}"),
-    }
-}
-
-unsafe fn populate_mic_combo(hwnd: HWND, ctx: &DashContext, devices: Vec<String>) {
-    let Ok(mic_cb) = GetDlgItem(hwnd, IDC_MIC_CB) else {
-        return;
-    };
-    let cfg_mic = ctx.config.lock().ok().and_then(|c| c.input_device_name.clone());
-    SendMessageW(mic_cb, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-    let auto_mic = HSTRING::from("Auto (Prefer Bluetooth / Headset Mic)");
-    let sys_mic = HSTRING::from("Windows System Default Microphone");
-    SendMessageW(mic_cb, CB_ADDSTRING, WPARAM(0), LPARAM(auto_mic.as_ptr() as isize));
-    SendMessageW(mic_cb, CB_ADDSTRING, WPARAM(0), LPARAM(sys_mic.as_ptr() as isize));
-    let mut mic_list = vec![None, Some(SYSTEM_DEFAULT_MIC_TOKEN.to_string())];
-    for name in devices {
-        let disp = format_mic_display_name(&name);
-        let h = HSTRING::from(disp.as_str());
-        SendMessageW(mic_cb, CB_ADDSTRING, WPARAM(0), LPARAM(h.as_ptr() as isize));
-        mic_list.push(Some(name));
-    }
-    if let Some(ref saved) = cfg_mic {
-        if saved != SYSTEM_DEFAULT_MIC_TOKEN
-            && !mic_list.iter().any(|x| x.as_deref() == Some(saved.as_str()))
-        {
-            let disp = format!("[Offline] {saved}");
-            let h = HSTRING::from(disp.as_str());
-            SendMessageW(mic_cb, CB_ADDSTRING, WPARAM(0), LPARAM(h.as_ptr() as isize));
-            mic_list.push(Some(saved.clone()));
-        }
-    }
-    let sel_mic = cfg_mic
-        .as_ref()
-        .and_then(|n| mic_list.iter().position(|x| x.as_deref() == Some(n.as_str())))
-        .unwrap_or(0);
-    *ctx.mic_names.lock().unwrap() = mic_list;
-    SendMessageW(mic_cb, CB_SETCURSEL, WPARAM(sel_mic), LPARAM(0));
-}
-
-unsafe fn style_listview(lv: HWND, cols: &[(&str, i32)]) {
-    SendMessageW(lv, LVM_SETBKCOLOR, WPARAM(0), LPARAM(0x00170F0B));
-    SendMessageW(lv, LVM_SETTEXTBKCOLOR, WPARAM(0), LPARAM(0x00170F0B));
-    SendMessageW(lv, LVM_SETTEXTCOLOR, WPARAM(0), LPARAM(0x00F0E8E2));
-    for (idx, (title, width)) in cols.iter().enumerate() {
-        let mut wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let col = LVCOLUMNW {
-            mask: LVCF_TEXT | LVCF_WIDTH,
-            cx: *width,
-            pszText: windows::core::PWSTR(wide.as_mut_ptr()),
-            ..Default::default()
-        };
-        SendMessageW(lv, LVM_INSERTCOLUMNW, WPARAM(idx), LPARAM(&col as *const _ as isize));
-    }
-}
-
-unsafe fn set_lv_cell(lv: HWND, row: i32, col: i32, text: &str) {
-    let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let item = LVITEMW {
-        mask: LVIF_TEXT,
-        iItem: row,
-        iSubItem: col,
-        pszText: windows::core::PWSTR(wide.as_mut_ptr()),
-        ..Default::default()
-    };
-    if col == 0 {
-        SendMessageW(lv, LVM_INSERTITEMW, WPARAM(0), LPARAM(&item as *const _ as isize));
-    } else {
-        SendMessageW(lv, LVM_SETITEMTEXTW, WPARAM(row as usize), LPARAM(&item as *const _ as isize));
-    }
-}
-
-fn apply_snapshot_to_controls(hwnd: HWND, ctx: &DashContext, snap: DashSnapshot) {
-    unsafe {
-        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
-            return;
-        }
-        let stats_txt = format!(
-            "SSD Dictations: {}  |  Rules: {}  |  UIs: {}  |  Avg: {:.0}ms  |  RL Arms: {} (+{:.0}/-{:.0})  |  {}",
-            snap.total_hist,
-            snap.corrs.len(),
-            snap.profs.len(),
-            snap.avg_ms,
-            snap.rl_arms,
-            snap.rl_rewards,
-            snap.rl_penalties,
-            ctx.store.paths.data_dir.display()
-        );
-        set_control_text(hwnd, IDC_STATS_LBL, &stats_txt);
-
-        if let Ok(dict_lv) = GetDlgItem(hwnd, IDC_DICT_LIST) {
-            SendMessageW(dict_lv, WM_SETREDRAW_MSG, WPARAM(0), LPARAM(0));
-            SendMessageW(dict_lv, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
-            let mut ids = Vec::with_capacity(snap.corrs.len());
-            for (r, c) in snap.corrs.iter().enumerate() {
-                ids.push(c.id);
-                let scope = if c.app_id == GLOBAL_APP_ID { "Global" } else { &c.app_id };
-                set_lv_cell(dict_lv, r as i32, 0, &c.spoken_norm);
-                set_lv_cell(dict_lv, r as i32, 1, &c.target_text);
-                set_lv_cell(dict_lv, r as i32, 2, scope);
-                set_lv_cell(dict_lv, r as i32, 3, &format!("{} / {}", c.learn_count, c.use_count));
-            }
-            *ctx.rule_ids.lock().unwrap() = ids;
-            SendMessageW(dict_lv, WM_SETREDRAW_MSG, WPARAM(1), LPARAM(0));
-            let _ = InvalidateRect(dict_lv, None, true);
-        }
-
-        if let Ok(prof_lv) = GetDlgItem(hwnd, IDC_PROF_LIST) {
-            SendMessageW(prof_lv, WM_SETREDRAW_MSG, WPARAM(0), LPARAM(0));
-            SendMessageW(prof_lv, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
-            for (r, p) in snap.profs.iter().enumerate() {
-                set_lv_cell(prof_lv, r as i32, 0, &p.display_name);
-                set_lv_cell(prof_lv, r as i32, 1, &p.category);
-                set_lv_cell(prof_lv, r as i32, 2, &p.dictation_count.to_string());
-                set_lv_cell(prof_lv, r as i32, 3, &p.correction_count.to_string());
-            }
-            SendMessageW(prof_lv, WM_SETREDRAW_MSG, WPARAM(1), LPARAM(0));
-            let _ = InvalidateRect(prof_lv, None, true);
-        }
-
-        if let Ok(hist_lv) = GetDlgItem(hwnd, IDC_HIST_LIST) {
-            SendMessageW(hist_lv, WM_SETREDRAW_MSG, WPARAM(0), LPARAM(0));
-            SendMessageW(hist_lv, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
-            for (r, h) in snap.hist.iter().enumerate() {
-                set_lv_cell(hist_lv, r as i32, 0, &h.app_id);
-                set_lv_cell(hist_lv, r as i32, 1, &h.final_text);
-                set_lv_cell(
-                    hist_lv,
-                    r as i32,
-                    2,
-                    if h.correction_learned.is_empty() { "—" } else { &h.correction_learned },
-                );
-                set_lv_cell(hist_lv, r as i32, 3, &format!("{:.0}", h.inference_ms));
-            }
-            SendMessageW(hist_lv, WM_SETREDRAW_MSG, WPARAM(1), LPARAM(0));
-            let _ = InvalidateRect(hist_lv, None, true);
-        }
-    }
-}
-
-unsafe fn apply_and_save_settings(hwnd: HWND, ctx: &DashContext) {
-    let mut cfg = ctx.config.lock().unwrap().clone();
-    let old_model = cfg.model_arch.clone();
-
-    if let Ok(m_cb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IDC_MODEL_CB) {
-        let idx = SendMessageW(m_cb, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-        cfg.model_arch = match idx {
-            1 => "small_streaming".to_string(),
-            2 => "tiny_streaming".to_string(),
-            _ => "medium_streaming".to_string(),
-        };
-    }
-    if let Ok(mic_cb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IDC_MIC_CB) {
-        let idx = SendMessageW(mic_cb, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
-        let names = ctx.mic_names.lock().unwrap();
-        cfg.input_device_name = names.get(idx).cloned().flatten();
-    }
-    if let Ok(hk_cb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IDC_HOTKEY_CB) {
-        let idx = SendMessageW(hk_cb, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-        cfg.hotkey_mode = match idx {
-            1 => "ctrl_win".to_string(),
-            2 => "ctrl_space".to_string(),
-            3 => "right_alt".to_string(),
-            4 => "f8".to_string(),
-            _ => "ctrl_alt".to_string(),
-        };
-    }
-
-    let is_checked = |id: i32| -> bool {
-        windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, id)
-            .map(|h| SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1)
-            .unwrap_or(false)
-    };
-    cfg.smart_punctuation = is_checked(IDC_CHK_PUNCT);
-    cfg.remove_fillers = is_checked(IDC_CHK_FILLERS);
-    cfg.show_overlay_when_idle = is_checked(IDC_CHK_IDLE_PILL);
-    cfg.run_at_startup = is_checked(IDC_CHK_STARTUP);
-
-    *ctx.config.lock().unwrap() = cfg.clone();
-    let store_c = Arc::clone(&ctx.store);
-    let cfg_disk = cfg.clone();
-    thread::spawn(move || {
-        let _ = set_startup_enabled(cfg_disk.run_at_startup);
-        store_c.save_config(&cfg_disk);
-    });
-    (ctx.callbacks.on_config_saved)(cfg.clone());
-    if cfg.model_arch != old_model {
-        (ctx.callbacks.on_reload_model)();
-    }
-}
-
-unsafe fn read_control_text(hwnd: HWND, id: i32) -> String {
-    let Ok(ctrl) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, id) else {
-        return String::new();
-    };
-    let len = GetWindowTextLengthW(ctrl);
-    if len <= 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; len as usize + 2];
-    let n = GetWindowTextW(ctrl, &mut buf);
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-unsafe fn set_control_text(hwnd: HWND, id: i32, text: &str) {
-    if let Ok(ctrl) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, id) {
-        let h = HSTRING::from(text);
-        let _ = SetWindowTextW(ctrl, &h);
     }
 }

@@ -22,7 +22,7 @@ use crate::audio_dsp::{
     CaptureSessionInfo, MicKind, PersistentMicCalibration, VoiceFrontendPipeline,
 };
 use crate::binary_store::BinaryStore;
-use crate::config::{AppConfig, AppPaths};
+use crate::config::{AppConfig, AppPaths, UiAppearanceConfig};
 use crate::correction_watcher::CorrectionWatcher;
 use crate::hotkey::{GlobalKeyboardManager, HotkeySignal};
 use crate::injector::inject_text;
@@ -89,6 +89,7 @@ struct ControllerState {
     paths: AppPaths,
     store: Arc<BinaryStore>,
     config: Mutex<AppConfig>,
+    appearance: Mutex<UiAppearanceConfig>,
     personalizer: Personalizer,
     capture: Mutex<AudioCapture>,
     mic_cal_map: Mutex<HashMap<String, PersistentMicCalibration>>,
@@ -723,20 +724,23 @@ unsafe extern "system" fn main_wnd_proc(
 
 fn open_dashboard(st: &Arc<ControllerState>) {
     let cfg = st.config.lock().unwrap().clone();
+    let app = st.appearance.lock().unwrap().clone();
     let st_save = Arc::clone(st);
+    let st_app = Arc::clone(st);
     let st_reload = Arc::clone(st);
     st.dashboard.open_or_focus(
         cfg,
+        app,
         move |new_cfg| {
             *st_save.config.lock().unwrap() = new_cfg.clone();
             if let Some(kb) = clone_keyboard(&st_save) {
                 kb.update_mode(&new_cfg.hotkey_mode, new_cfg.hands_free_hotkey_enabled);
             }
             st_save.pill.set_show_when_idle(new_cfg.show_overlay_when_idle);
-            post_pill(
-                &st_save,
-                PillUiEvent::ShowNotice("Settings & microphone saved".to_string(), false),
-            );
+        },
+        move |new_app| {
+            *st_app.appearance.lock().unwrap() = new_app.clone();
+            st_app.pill.apply_appearance(new_app);
         },
         move || {
             load_model_async(Arc::clone(&st_reload));
@@ -851,7 +855,8 @@ fn main() {
         .unwrap_or_default()
     };
 
-    let pill = OverlayPill::create(hwnd, cfg.show_overlay_when_idle);
+    let appearance = store.load_appearance();
+    let pill = OverlayPill::create(hwnd, cfg.show_overlay_when_idle, appearance.clone());
     let tray = TrayIcon::create(hwnd);
     let dashboard = DashboardManager::new(hwnd, Arc::clone(&store));
 
@@ -860,6 +865,7 @@ fn main() {
         paths: paths.clone(),
         store: Arc::clone(&store),
         config: Mutex::new(cfg.clone()),
+        appearance: Mutex::new(appearance),
         personalizer: Personalizer::new(),
         capture: Mutex::new(AudioCapture::new()),
         mic_cal_map: Mutex::new(HashMap::new()),

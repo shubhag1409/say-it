@@ -1,6 +1,6 @@
 #include <winver.h>
 
-1 ICON "../assets/wispr_byte.ico"
+1 ICON "../assets/sayit.ico"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     0,2,0,0

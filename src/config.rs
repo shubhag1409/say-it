@@ -61,6 +61,34 @@ impl Default for AppConfig {
     }
 }
 
+/// UI appearance and overlay pill preferences copied from SayIt1, stored in `appearance.bin`
+/// separately so `AppConfig` binary layout remains backward-compatible with `config.bin`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UiAppearanceConfig {
+    pub app_theme: String,             // "light" | "dark" | "claude" | "teal" | "teal-dark"
+    pub wave_theme: String,            // "black-white" | "black-blue" | "black-rainbow" | "custom"
+    pub custom_wave_mode: String,      // "solid" | "gradient"
+    pub custom_wave_from: String,      // "#a78bfa"
+    pub custom_wave_to: String,        // "#f472b6"
+    pub overlay_width: String,         // "short" | "medium" | "long"
+    pub overlay_show_duration: bool,
+}
+
+impl Default for UiAppearanceConfig {
+    fn default() -> Self {
+        Self {
+            app_theme: "teal-dark".to_string(),
+            wave_theme: "black-rainbow".to_string(),
+            custom_wave_mode: "gradient".to_string(),
+            custom_wave_from: "#a78bfa".to_string(),
+            custom_wave_to: "#f472b6".to_string(),
+            overlay_width: "medium".to_string(),
+            overlay_show_duration: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root: PathBuf,

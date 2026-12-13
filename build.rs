@@ -2,7 +2,8 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=launcher/wispr_byte.rc");
-    println!("cargo:rerun-if-changed=assets/wispr_byte.ico");
+    println!("cargo:rerun-if-changed=assets/sayit.ico");
+    println!("cargo:rerun-if-changed=src/ui/dashboard.html");
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let res_path = format!("{}/wispr_byte_res.o", out_dir);
