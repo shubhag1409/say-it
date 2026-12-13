@@ -25,7 +25,7 @@ use crate::binary_store::BinaryStore;
 use crate::config::{AppConfig, AppPaths, UiAppearanceConfig};
 use crate::correction_watcher::CorrectionWatcher;
 use crate::hotkey::{GlobalKeyboardManager, HotkeySignal};
-use crate::injector::inject_text;
+use crate::injector::{copy_text_to_clipboard, inject_text, is_foreground_target_still_active};
 use crate::moonshine::{ModelArch, MoonshineLib, MoonshineTranscriber};
 use crate::personalizer::Personalizer;
 use crate::ui::dashboard::DashboardManager;
@@ -536,20 +536,32 @@ fn handle_stop_recording(st: Arc<ControllerState>) {
             return;
         }
 
-        let pre_uia = if cfg.auto_learn_corrections {
+        let pre_uia = if cfg.auto_learn_corrections && is_foreground_target_still_active(&ctx) {
             clone_watcher(&st).and_then(|w| w.capture_pre_injection_text())
         } else {
             None
         };
 
-        let _method = inject_text(
+        let method = inject_text(
             &pers.final_text,
             &ctx,
             cfg.paste_injection_threshold_chars,
             cfg.restore_clipboard,
         );
 
-        st.store.increment_app_counts(&ctx.ui_id, 1, 0);
+        let aborted_focus = method == "aborted_focus_changed";
+        if aborted_focus {
+            let copied = copy_text_to_clipboard(&pers.final_text);
+            let msg = if copied {
+                "Window changed — copied to clipboard"
+            } else {
+                "Window changed — dictation canceled"
+            };
+            post_pill(&st, PillUiEvent::ShowNotice(msg.to_string(), false));
+        } else {
+            st.store.increment_app_counts(&ctx.ui_id, 1, 0);
+        }
+
         st.store.record_text_stats(&pers.final_text, &ctx.ui_id, 1);
         let hist_id = st.store.append_history(
             &ctx.ui_id,
@@ -561,12 +573,14 @@ fn handle_stop_recording(st: Arc<ControllerState>) {
             &cfg.model_arch,
         );
 
-        post_pill(&st, PillUiEvent::SetIdle);
+        if !aborted_focus {
+            post_pill(&st, PillUiEvent::SetIdle);
+        }
         unsafe {
             let _ = PostMessageW(st.hwnd, WM_APP_REFRESH_DASHBOARD, WPARAM(0), LPARAM(0));
         }
 
-        if cfg.auto_learn_corrections {
+        if cfg.auto_learn_corrections && !aborted_focus {
             if let Some(w) = clone_watcher(&st) {
                 w.start_watch(hist_id, ctx, pers.final_text, pre_uia, pers.trace);
             }

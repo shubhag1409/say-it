@@ -683,3 +683,83 @@ fn test_bluetooth_headset_auto_priority_and_per_mic_bias() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn test_injector_target_window_recheck_blocks_wrong_app_and_tab_switch() {
+    use crate::injector::is_same_target_window;
+
+    let gmail_tab = ActiveWindowContext {
+        hwnd: 0x1234,
+        process_name: "chrome.exe".to_string(),
+        window_title: "Inbox - Gmail - Google Chrome".to_string(),
+        ui_id: "chrome.exe::gmail".to_string(),
+        display_name: "Gmail (Google Chrome)".to_string(),
+        category: "email".to_string(),
+        is_legacy_console: false,
+    };
+
+    // Minor title update in same app & HWND stays allowed
+    let mut gmail_updated_title = gmail_tab.clone();
+    gmail_updated_title.window_title = "Inbox (2) - Gmail - Google Chrome".to_string();
+    assert!(is_same_target_window(&gmail_tab, &gmail_updated_title));
+
+    // Switching to another app window (different HWND) is blocked
+    let slack_window = ActiveWindowContext {
+        hwnd: 0x5678,
+        process_name: "slack.exe".to_string(),
+        window_title: "Slack".to_string(),
+        ui_id: "slack.exe".to_string(),
+        display_name: "Slack".to_string(),
+        category: "chat".to_string(),
+        is_legacy_console: false,
+    };
+    assert!(!is_same_target_window(&gmail_tab, &slack_window));
+
+    // Switching tabs inside the same Chrome HWND (gmail -> slack) is also blocked
+    let chrome_slack_tab = ActiveWindowContext {
+        hwnd: 0x1234,
+        process_name: "chrome.exe".to_string(),
+        window_title: "Slack - Google Chrome".to_string(),
+        ui_id: "chrome.exe::slack".to_string(),
+        display_name: "Slack (Google Chrome)".to_string(),
+        category: "chat".to_string(),
+        is_legacy_console: false,
+    };
+    assert!(!is_same_target_window(&gmail_tab, &chrome_slack_tab));
+}
+
+#[test]
+fn test_injector_newline_uses_shift_enter_in_gui_apps() {
+    use crate::hotkey::{VK_LSHIFT, VK_RETURN};
+    use crate::injector::{build_unicode_inputs, should_use_shift_enter_for_newline};
+    use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
+
+    let chat_ctx = ctx("slack.exe", "chat", "Slack");
+    assert!(should_use_shift_enter_for_newline(&chat_ctx));
+
+    let code_ctx = ctx("code.exe", "code", "VS Code");
+    assert!(should_use_shift_enter_for_newline(&code_ctx));
+
+    let mut legacy_cmd = ctx("cmd.exe", "terminal", "Command Prompt");
+    legacy_cmd.is_legacy_console = true;
+    assert!(!should_use_shift_enter_for_newline(&legacy_cmd));
+
+    // Verify "a\nb" emits Shift+Enter (VK_LSHIFT down -> VK_RETURN down -> VK_RETURN up -> VK_LSHIFT up)
+    let inputs = build_unicode_inputs("a\nb", true);
+    let vk_seq: Vec<(u16, bool)> = unsafe {
+        inputs
+            .iter()
+            .map(|inp| {
+                let ki = inp.Anonymous.ki;
+                (ki.wVk.0, (ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0)
+            })
+            .collect()
+    };
+
+    // 'a' down/up (2 unicode events), '\n' Shift+Enter (4 vk events), 'b' down/up (2 unicode events)
+    assert_eq!(vk_seq.len(), 8);
+    assert_eq!(vk_seq[2], (VK_LSHIFT, false));
+    assert_eq!(vk_seq[3], (VK_RETURN, false));
+    assert_eq!(vk_seq[4], (VK_RETURN, true));
+    assert_eq!(vk_seq[5], (VK_LSHIFT, true));
+}

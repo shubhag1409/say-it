@@ -4,7 +4,7 @@ use crate::hotkey::{
     send_mask_key, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
     VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, WISPR_INJECT_TAG,
 };
-use crate::win_context::ActiveWindowContext;
+use crate::win_context::{get_active_window_context, ActiveWindowContext};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -133,15 +133,66 @@ fn set_clipboard_text(text: &str) -> bool {
     false
 }
 
-pub fn send_unicode_text(text: &str) {
+pub fn copy_text_to_clipboard(text: &str) -> bool {
     if text.is_empty() {
-        return;
+        return false;
+    }
+    set_clipboard_text(text)
+}
+
+pub fn is_same_target_window(expected: &ActiveWindowContext, current: &ActiveWindowContext) -> bool {
+    if expected.hwnd == 0 {
+        return current.hwnd != 0;
+    }
+    if current.hwnd != expected.hwnd {
+        return false;
+    }
+    if !expected.process_name.is_empty()
+        && !current.process_name.is_empty()
+        && expected.process_name != current.process_name
+    {
+        return false;
+    }
+    if (expected.ui_id.contains("::") || current.ui_id.contains("::"))
+        && expected.ui_id != current.ui_id
+    {
+        return false;
+    }
+    true
+}
+
+pub fn is_foreground_target_still_active(expected: &ActiveWindowContext) -> bool {
+    let current = get_active_window_context();
+    is_same_target_window(expected, &current)
+}
+
+pub fn should_use_shift_enter_for_newline(ctx: &ActiveWindowContext) -> bool {
+    !ctx.is_legacy_console
+}
+
+pub fn build_unicode_inputs(text: &str, use_shift_enter: bool) -> Vec<INPUT> {
+    if text.is_empty() {
+        return Vec::new();
     }
     let norm = text.replace("\r\n", "\n");
     let mut inputs = Vec::with_capacity(norm.len() * 2);
 
     for ch in norm.chars() {
         if ch == '\n' {
+            if use_shift_enter {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(VK_LSHIFT),
+                            wScan: 0,
+                            dwFlags: Default::default(),
+                            time: 0,
+                            dwExtraInfo: WISPR_INJECT_TAG,
+                        },
+                    },
+                });
+            }
             inputs.push(INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -166,6 +217,20 @@ pub fn send_unicode_text(text: &str) {
                     },
                 },
             });
+            if use_shift_enter {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(VK_LSHIFT),
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: WISPR_INJECT_TAG,
+                        },
+                    },
+                });
+            }
             continue;
         }
         let mut units = [0u16; 2];
@@ -196,6 +261,14 @@ pub fn send_unicode_text(text: &str) {
                 },
             });
         }
+    }
+    inputs
+}
+
+pub fn send_unicode_text_with_mode(text: &str, use_shift_enter: bool) {
+    let inputs = build_unicode_inputs(text, use_shift_enter);
+    if inputs.is_empty() {
+        return;
     }
 
     for chunk in inputs.chunks(120) {
@@ -271,11 +344,22 @@ pub fn inject_text(
     if text.is_empty() {
         return "noop";
     }
+    if !is_foreground_target_still_active(ctx) {
+        return "aborted_focus_changed";
+    }
+
     release_stuck_modifiers();
 
-    let use_paste = text.chars().count() > paste_threshold_chars && !ctx.is_legacy_console;
+    // Recheck active window right after releasing modifiers (which can wait up to 250ms).
+    if !is_foreground_target_still_active(ctx) {
+        return "aborted_focus_changed";
+    }
+
+    let shift_enter = should_use_shift_enter_for_newline(ctx);
+    let use_paste =
+        (text.chars().count() > paste_threshold_chars || text.contains('\n')) && !ctx.is_legacy_console;
     if !use_paste {
-        send_unicode_text(text);
+        send_unicode_text_with_mode(text, shift_enter);
         return "sendinput";
     }
 
@@ -286,11 +370,23 @@ pub fn inject_text(
     };
 
     if !set_clipboard_text(text) {
-        send_unicode_text(text);
+        if !is_foreground_target_still_active(ctx) {
+            return "aborted_focus_changed";
+        }
+        send_unicode_text_with_mode(text, shift_enter);
         return "sendinput";
     }
 
     thread::sleep(Duration::from_millis(25));
+    // Recheck right before sending Ctrl+V so pasted text never lands in a newly switched window.
+    if !is_foreground_target_still_active(ctx) {
+        if restore_clipboard {
+            if let Some(prev) = prev_clip {
+                let _ = set_clipboard_text(&prev);
+            }
+        }
+        return "aborted_focus_changed";
+    }
     send_ctrl_v();
 
     if restore_clipboard {
