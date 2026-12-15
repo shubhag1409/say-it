@@ -5,7 +5,7 @@
 
 > [!TIP]
 > **Just want to use Say it without installing Rust?**  
-> Download **`Say-it-v0.2.0-win64.zip`** from **[Releases](../../releases)**, extract all 3 files (`Say it.exe`, `moonshine.dll`, `onnxruntime.dll`), and double-click **`Say it.exe`**.
+> Download **`Say-it-v0.2.1-win64.zip`** from **[Releases](../../releases)**, extract the bundle (`Say it.exe`, `moonshine.dll`, `onnxruntime.dll`, `WebView2Loader.dll`), and double-click **`Say it.exe`**.
 
 ---
 

@@ -619,6 +619,7 @@ const state = {
     remove_fillers: true,
     auto_learn_corrections: true,
     restore_clipboard: true,
+    sound_feedback: true,
     show_overlay_when_idle: true,
     run_at_startup: true,
   },
@@ -1228,6 +1229,10 @@ function renderSettings() {
         <div class="setting-row">
           <div><div class="sm" style="font-weight:500;">Restore clipboard after inserting</div><div class="xs muted">Preserves previous clipboard contents when pasting long transcripts</div></div>
           <button class="switch ${c.restore_clipboard?'on':''}" data-cfg-toggle="restore_clipboard"><span class="switch-knob"></span></button>
+        </div>
+        <div class="setting-row">
+          <div><div class="sm" style="font-weight:500;">Dictation start &amp; end sound</div><div class="xs muted">Plays a subtle chime when recording begins and ends</div></div>
+          <button class="switch ${c.sound_feedback?'on':''}" data-cfg-toggle="sound_feedback"><span class="switch-knob"></span></button>
         </div>
         <div class="setting-row">
           <div><div class="sm" style="font-weight:500;">Show idle bottom pill</div><div class="xs muted">Displays the sleek capsule trigger near taskbar when idle</div></div>

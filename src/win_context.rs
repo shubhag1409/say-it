@@ -14,7 +14,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
     UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -206,39 +207,192 @@ unsafe fn get_window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..copied.max(0) as usize]).trim().to_string()
 }
 
+unsafe fn read_text_from_uia_elem(elem: &IUIAutomationElement, max_chars: i32) -> Option<String> {
+    if elem.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+        return None;
+    }
+    if let Ok(tp_unk) = elem.GetCurrentPattern(UIA_TextPatternId) {
+        if let Ok(tp) = tp_unk.cast::<IUIAutomationTextPattern>() {
+            if let Ok(range) = tp.DocumentRange() {
+                if let Ok(txt) = range.GetText(max_chars) {
+                    return Some(txt.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(vp_unk) = elem.GetCurrentPattern(UIA_ValuePatternId) {
+        if let Ok(vp) = vp_unk.cast::<IUIAutomationValuePattern>() {
+            if let Ok(txt) = vp.CurrentValue() {
+                let s = txt.to_string();
+                let clipped: String = s.chars().take(max_chars.max(0) as usize).collect();
+                return Some(clipped);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn read_before_caret_from_uia_elem(
+    elem: &IUIAutomationElement,
+    max_chars: usize,
+) -> Option<String> {
+    if elem.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+        return None;
+    }
+    if let Ok(tp_unk) = elem.GetCurrentPattern(UIA_TextPatternId) {
+        if let Ok(tp) = tp_unk.cast::<IUIAutomationTextPattern>() {
+            if let Ok(sel_arr) = tp.GetSelection() {
+                let len = sel_arr.Length().unwrap_or(0);
+                if len > 0 {
+                    if let (Ok(sel_range), Ok(doc_range)) =
+                        (sel_arr.GetElement(0), tp.DocumentRange())
+                    {
+                        if doc_range
+                            .MoveEndpointByRange(
+                                TextPatternRangeEndpoint_End,
+                                &sel_range,
+                                TextPatternRangeEndpoint_Start,
+                            )
+                            .is_ok()
+                        {
+                            if let Ok(txt) = doc_range.GetText(-1) {
+                                let s = txt.to_string();
+                                return Some(tail_chars(&s, max_chars));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(range) = tp.DocumentRange() {
+                if let Ok(txt) = range.GetText(-1) {
+                    let s = txt.to_string();
+                    return Some(tail_chars(&s, max_chars));
+                }
+            }
+        }
+    }
+    if let Ok(vp_unk) = elem.GetCurrentPattern(UIA_ValuePatternId) {
+        if let Ok(vp) = vp_unk.cast::<IUIAutomationValuePattern>() {
+            if let Ok(txt) = vp.CurrentValue() {
+                return Some(tail_chars(&txt.to_string(), max_chars));
+            }
+        }
+    }
+    None
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().skip(total - max_chars).collect()
+    }
+}
+
 pub fn read_focused_element_text(max_chars: i32) -> Option<(String, String)> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let auto: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
         let elem = auto.GetFocusedElement().ok()?;
+        if elem.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+            return None;
+        }
 
         let ct = elem.CurrentControlType().map(|v| v.0).unwrap_or(0);
         let aid = elem.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
         let name = elem.CurrentName().map(|b| b.to_string()).unwrap_or_default();
         let sig = format!("{ct}|{aid}|{}", &name[..name.len().min(40)]);
 
-        if let Ok(tp_unk) = elem.GetCurrentPattern(UIA_TextPatternId) {
-            if let Ok(tp) = tp_unk.cast::<IUIAutomationTextPattern>() {
-                if let Ok(range) = tp.DocumentRange() {
-                    if let Ok(txt) = range.GetText(max_chars) {
-                        return Some((txt.to_string(), sig));
-                    }
-                }
-            }
+        if let Some(txt) = read_text_from_uia_elem(&elem, max_chars) {
+            return Some((txt, sig));
         }
 
-        if let Ok(vp_unk) = elem.GetCurrentPattern(UIA_ValuePatternId) {
-            if let Ok(vp) = vp_unk.cast::<IUIAutomationValuePattern>() {
-                if let Ok(txt) = vp.CurrentValue() {
-                    let s = txt.to_string();
-                    let clipped: String = s.chars().take(max_chars as usize).collect();
-                    return Some((clipped, sig));
+        // Chromium, Electron, and Office frequently expose TextPattern 1..4 levels above focus.
+        if let Ok(walker) = auto.ControlViewWalker() {
+            let mut cur = elem;
+            for _ in 0..4 {
+                let Ok(parent) = walker.GetParentElement(&cur) else {
+                    break;
+                };
+                if let Some(txt) = read_text_from_uia_elem(&parent, max_chars) {
+                    return Some((txt, sig));
                 }
+                cur = parent;
             }
         }
     }
     None
+}
+
+pub fn read_caret_text_before(max_chars: usize) -> Option<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let auto: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let elem = auto.GetFocusedElement().ok()?;
+        if elem.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+            return None;
+        }
+        if let Some(txt) = read_before_caret_from_uia_elem(&elem, max_chars) {
+            return Some(txt);
+        }
+        if let Ok(walker) = auto.ControlViewWalker() {
+            let mut cur = elem;
+            for _ in 0..4 {
+                let Ok(parent) = walker.GetParentElement(&cur) else {
+                    break;
+                };
+                if let Some(txt) = read_before_caret_from_uia_elem(&parent, max_chars) {
+                    return Some(txt);
+                }
+                cur = parent;
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_screen_keyterms(
+    window_title: &str,
+    text_before: Option<&str>,
+    limit: usize,
+) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "Google", "Chrome", "Microsoft", "Edge", "Brave", "Firefox", "Visual", "Studio", "Code",
+        "Inbox", "Compose", "Untitled", "Document", "Window", "Windows", "PowerShell", "Terminal",
+        "Slack", "Discord", "Notion", "Obsidian", "WhatsApp", "Telegram", "Outlook", "The",
+        "This", "That", "With", "From", "Your", "Please", "Thanks", "Hello", "Today",
+    ];
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for source in [Some(window_title), text_before].into_iter().flatten() {
+        for raw in source.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            let tok = raw.trim_matches(|c: char| c == '_' || c == '-');
+            let len = tok.chars().count();
+            if !(3..=28).contains(&len) || STOP.contains(&tok) {
+                continue;
+            }
+            let has_upper = tok.chars().any(|c| c.is_uppercase());
+            let has_inner_upper = tok.chars().skip(1).any(|c| c.is_uppercase());
+            let is_snake = tok.contains('_');
+            if !(has_upper || is_snake) {
+                continue;
+            }
+            // Prioritize CamelCase, snake_case, acronyms, and capitalized proper nouns.
+            let _ = has_inner_upper;
+            let low = tok.to_lowercase();
+            if seen.insert(low) {
+                out.push(tok.to_string());
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -273,7 +427,7 @@ pub fn set_startup_enabled(enabled: bool) -> bool {
         let ok = if enabled {
             let exe = std::env::current_exe()
                 .map(|p| format!("\"{}\"", p.display()))
-                .unwrap_or_else(|_| "\"C:\\Users\\shubh\\projects\\wispr-byte\\Say it.exe\"".to_string());
+                .unwrap_or_else(|_| "\"C:\\Users\\shubh\\projects\\say-it\\desktop\\dist\\Say it.exe\"".to_string());
             let mut wide: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_slice = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             let res = RegSetValueExW(hkey, &val, 0, REG_SZ, Some(byte_slice)).is_ok();

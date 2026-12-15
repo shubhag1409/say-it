@@ -6,14 +6,17 @@ use crate::hotkey::{
 };
 use crate::win_context::{get_active_window_context, ActiveWindowContext};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, VIRTUAL_KEY,
@@ -21,6 +24,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 const CF_UNICODETEXT: u32 = 13;
 const VK_V: u16 = 0x56;
+const CLIPBOARD_SNAPSHOT_BUDGET_MS: u128 = 120;
+const CLIPBOARD_SNAPSHOT_MAX_BYTES: usize = 16 * 1024 * 1024;
+static PASTE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn clipboard_format_is_copyable(format: u32) -> bool {
+    const CF_BITMAP: u32 = 2;
+    const CF_METAFILEPICT: u32 = 3;
+    const CF_PALETTE: u32 = 9;
+    const CF_ENHMETAFILE: u32 = 14;
+    !matches!(format, CF_BITMAP | CF_METAFILEPICT | CF_PALETTE | CF_ENHMETAFILE)
+        && !(0x0080..=0x008F).contains(&format)
+        && !(0x0200..=0x03FF).contains(&format)
+}
+
+enum ClipboardBackup {
+    Snapshot(Vec<(u32, Vec<u8>)>),
+    Text(String),
+}
 
 fn is_key_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
@@ -71,38 +92,117 @@ pub fn release_stuck_modifiers() {
     }
 }
 
-fn get_clipboard_text() -> Option<String> {
+fn capture_clipboard_backup() -> Option<ClipboardBackup> {
+    let started = Instant::now();
     unsafe {
         for _ in 0..5 {
             if OpenClipboard(HWND::default()).is_ok() {
-                let res = if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
-                    if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
+                let mut formats = Vec::new();
+                let mut total_bytes = 0usize;
+                let mut overflow = false;
+                let mut fmt = EnumClipboardFormats(0);
+                while fmt != 0 {
+                    if started.elapsed().as_millis() > CLIPBOARD_SNAPSHOT_BUDGET_MS {
+                        overflow = true;
+                        break;
+                    }
+                    if clipboard_format_is_copyable(fmt) {
+                        if let Ok(h) = GetClipboardData(fmt) {
+                            let hg = HGLOBAL(h.0);
+                            let sz = GlobalSize(hg);
+                            if sz > 0 {
+                                if total_bytes.saturating_add(sz) > CLIPBOARD_SNAPSHOT_MAX_BYTES {
+                                    overflow = true;
+                                    break;
+                                }
+                                let ptr = GlobalLock(hg);
+                                if !ptr.is_null() {
+                                    let bytes =
+                                        std::slice::from_raw_parts(ptr as *const u8, sz).to_vec();
+                                    let _ = GlobalUnlock(hg);
+                                    total_bytes += bytes.len();
+                                    formats.push((fmt, bytes));
+                                }
+                            }
+                        }
+                    }
+                    fmt = EnumClipboardFormats(fmt);
+                }
+
+                if !overflow && !formats.is_empty() {
+                    let _ = CloseClipboard();
+                    return Some(ClipboardBackup::Snapshot(formats));
+                }
+
+                let text_fallback = if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
+                    GetClipboardData(CF_UNICODETEXT).ok().and_then(|h| {
                         let ptr = GlobalLock(HGLOBAL(h.0));
-                        if !ptr.is_null() {
+                        if ptr.is_null() {
+                            None
+                        } else {
                             let wptr = ptr as *const u16;
                             let mut len = 0;
                             while *wptr.add(len) != 0 {
                                 len += 1;
                             }
-                            let txt = String::from_utf16_lossy(std::slice::from_raw_parts(wptr, len));
+                            let txt =
+                                String::from_utf16_lossy(std::slice::from_raw_parts(wptr, len));
                             let _ = GlobalUnlock(HGLOBAL(h.0));
                             Some(txt)
-                        } else {
-                            None
                         }
-                    } else {
-                        None
-                    }
+                    })
                 } else {
                     None
                 };
                 let _ = CloseClipboard();
-                return res;
+                return text_fallback.map(ClipboardBackup::Text);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(8));
         }
     }
     None
+}
+
+fn restore_clipboard_backup(backup: ClipboardBackup, expected_gen: u64) {
+    if PASTE_GENERATION.load(Ordering::Acquire) != expected_gen {
+        return;
+    }
+    match backup {
+        ClipboardBackup::Text(prev) => {
+            let _ = set_clipboard_text(&prev);
+        }
+        ClipboardBackup::Snapshot(formats) => unsafe {
+            for _ in 0..5 {
+                if PASTE_GENERATION.load(Ordering::Acquire) != expected_gen {
+                    return;
+                }
+                if OpenClipboard(HWND::default()).is_ok() {
+                    let _ = EmptyClipboard();
+                    for (fmt, data) in &formats {
+                        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) {
+                            let ptr = GlobalLock(hmem);
+                            if !ptr.is_null() {
+                                ptr::copy_nonoverlapping(
+                                    data.as_ptr(),
+                                    ptr as *mut u8,
+                                    data.len(),
+                                );
+                                let _ = GlobalUnlock(hmem);
+                                if SetClipboardData(*fmt, HANDLE(hmem.0)).is_err() {
+                                    let _ = GlobalFree(hmem);
+                                }
+                            } else {
+                                let _ = GlobalFree(hmem);
+                            }
+                        }
+                    }
+                    let _ = CloseClipboard();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+        },
+    }
 }
 
 fn set_clipboard_text(text: &str) -> bool {
@@ -363,8 +463,9 @@ pub fn inject_text(
         return "sendinput";
     }
 
+    let paste_gen = PASTE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let prev_clip = if restore_clipboard {
-        get_clipboard_text()
+        capture_clipboard_backup()
     } else {
         None
     };
@@ -377,12 +478,12 @@ pub fn inject_text(
         return "sendinput";
     }
 
-    thread::sleep(Duration::from_millis(25));
+    thread::sleep(Duration::from_millis(15));
     // Recheck right before sending Ctrl+V so pasted text never lands in a newly switched window.
     if !is_foreground_target_still_active(ctx) {
         if restore_clipboard {
             if let Some(prev) = prev_clip {
-                let _ = set_clipboard_text(&prev);
+                restore_clipboard_backup(prev, paste_gen);
             }
         }
         return "aborted_focus_changed";
@@ -393,7 +494,7 @@ pub fn inject_text(
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(180));
             if let Some(prev) = prev_clip {
-                let _ = set_clipboard_text(&prev);
+                restore_clipboard_backup(prev, paste_gen);
             }
         });
     }

@@ -361,6 +361,10 @@ struct WebCmd {
     appearance: Option<UiAppearanceConfig>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct ConfigPatch {
     model_arch: String,
@@ -370,6 +374,8 @@ struct ConfigPatch {
     remove_fillers: bool,
     auto_learn_corrections: bool,
     restore_clipboard: bool,
+    #[serde(default = "default_true")]
+    sound_feedback: bool,
     show_overlay_when_idle: bool,
     run_at_startup: bool,
 }
@@ -483,6 +489,7 @@ fn handle_web_message(ctx: &Arc<DashContext>, raw: &str) {
                 cfg.remove_fillers = p.remove_fillers;
                 cfg.auto_learn_corrections = p.auto_learn_corrections;
                 cfg.restore_clipboard = p.restore_clipboard;
+                cfg.sound_feedback = p.sound_feedback;
                 cfg.show_overlay_when_idle = p.show_overlay_when_idle;
                 cfg.run_at_startup = p.run_at_startup;
                 *ctx.config.lock().unwrap() = cfg.clone();
@@ -595,6 +602,7 @@ fn flush_pending_to_webview(ctx: &DashContext) {
                 "remove_fillers": snap.cfg.remove_fillers,
                 "auto_learn_corrections": snap.cfg.auto_learn_corrections,
                 "restore_clipboard": snap.cfg.restore_clipboard,
+                "sound_feedback": snap.cfg.sound_feedback,
                 "show_overlay_when_idle": snap.cfg.show_overlay_when_idle,
                 "run_at_startup": snap.cfg.run_at_startup,
             },

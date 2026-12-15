@@ -763,3 +763,115 @@ fn test_injector_newline_uses_shift_enter_in_gui_apps() {
     assert_eq!(vk_seq[4], (VK_RETURN, true));
     assert_eq!(vk_seq[5], (VK_LSHIFT, true));
 }
+
+#[test]
+fn test_word_confidence_gating_and_caret_context_formatting() {
+    use crate::moonshine::WordConfidence;
+
+    let paths = temp_paths("conf_ctx");
+    let store = BinaryStore::open(paths.clone());
+    let pers = Personalizer::new();
+    let cfg = AppConfig::default();
+    let gmail = ctx("chrome.exe::gmail", "email", "Gmail");
+
+    store.upsert_correction(
+        "plie",
+        "PLIEEEEEL",
+        &phonetic_code("plie"),
+        &tight_phonetic_code("plie"),
+        GLOBAL_APP_ID,
+        1.0,
+    );
+
+    // High confidence on "plee" blocks fuzzy phonetic overwrite; low confidence allows it.
+    let high_conf = vec![WordConfidence {
+        text: "plee".to_string(),
+        confidence: 0.92,
+    }];
+    let kept = pers.personalize_with_context(&store, "my plee.", &high_conf, &gmail, &cfg, None);
+    assert_eq!(kept.final_text, "My plee.");
+
+    let low_conf = vec![WordConfidence {
+        text: "plee".to_string(),
+        confidence: 0.45,
+    }];
+    let fixed = pers.personalize_with_context(&store, "my plee.", &low_conf, &gmail, &cfg, None);
+    assert_eq!(fixed.final_text, "My PLIEEEEEL.");
+
+    // Mid-sentence cursor context adds leading space and suppresses forced uppercase.
+    let cont = pers.personalize_with_context(
+        &store,
+        "this works well",
+        &[],
+        &gmail,
+        &cfg,
+        Some("Hello"),
+    );
+    assert_eq!(cont.final_text, " this works well.");
+
+    // After sentence boundary + trailing space, no extra space and capitalizes cleanly.
+    let new_sent = pers.personalize_with_context(
+        &store,
+        "this works well",
+        &[],
+        &gmail,
+        &cfg,
+        Some("Hello. "),
+    );
+    assert_eq!(new_sent.final_text, "This works well.");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn test_screen_keyterms_clipboard_filter_and_clean_fallback() {
+    use crate::injector::clipboard_format_is_copyable;
+    use crate::win_context::extract_screen_keyterms;
+
+    let terms = extract_screen_keyterms(
+        "audio_dsp.rs - wispr-byte - Visual Studio Code",
+        Some("Check MoonshineTranscriber with Shubham before deploy"),
+        16,
+    );
+    assert!(terms.iter().any(|t| t == "audio_dsp"));
+    assert!(terms.iter().any(|t| t == "MoonshineTranscriber"));
+    assert!(terms.iter().any(|t| t == "Shubham"));
+    assert!(!terms.iter().any(|t| t == "Visual" || t == "Studio" || t == "Code"));
+
+    assert!(clipboard_format_is_copyable(13)); // CF_UNICODETEXT
+    assert!(clipboard_format_is_copyable(8)); // CF_DIB
+    assert!(!clipboard_format_is_copyable(2)); // CF_BITMAP
+    assert!(!clipboard_format_is_copyable(14)); // CF_ENHMETAFILE
+
+    let mut fe = VoiceFrontendPipeline::new(PersistentMicCalibration::default());
+    let quiet: Vec<f32> = (0..4800)
+        .map(|i| 0.004 * (2.0 * std::f32::consts::PI * 240.0 * (i as f32) / 48000.0).sin())
+        .collect();
+    let (cond, clean) = fe.process_chunk_with_clean(&quiet, 48_000);
+    assert!(!cond.is_empty() && cond.len() == clean.len());
+    let cond_rms = (cond.iter().map(|v| v * v).sum::<f32>() / cond.len() as f32).sqrt();
+    let clean_rms = (clean.iter().map(|v| v * v).sum::<f32>() / clean.len() as f32).sqrt();
+    assert!(cond_rms > clean_rms, "AGC should boost conditioned > pre-AGC clean");
+}
+
+#[test]
+fn test_dictation_chime_wav_header_and_bounds() {
+    use crate::audio_dsp::build_chime_wav_bytes;
+
+    let wav = build_chime_wav_bytes();
+    assert!(wav.len() > 44 && wav.len() < 16_384);
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..16], b"WAVEfmt ");
+    assert_eq!(&wav[36..40], b"data");
+    let sr = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+    assert_eq!(sr, 24_000);
+    let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+    assert_eq!(wav.len(), 44 + data_len);
+    // Verify chime stays soft and never clips
+    let max_abs = wav[44..]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    assert!(max_abs > 1000 && max_abs < 10_000, "unexpected chime peak: {max_abs}");
+}

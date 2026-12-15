@@ -108,10 +108,18 @@ const _: () = assert!(std::mem::size_of::<TranscriptLineC>() == 88);
 const _: () = assert!(std::mem::size_of::<TranscriptC>() == 16);
 
 #[derive(Debug, Clone)]
+pub struct WordConfidence {
+    pub text: String,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct TranscriptLine {
     pub id: u64,
     pub text: String,
+    #[allow(dead_code)]
     pub is_complete: bool,
+    pub words: Vec<WordConfidence>,
 }
 
 type FnErrorToString = unsafe extern "C" fn(i32) -> *const c_char;
@@ -162,13 +170,16 @@ fn find_moonshine_dll() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("moonshine.dll"));
+            candidates.push(dir.join("dist").join("moonshine.dll"));
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("moonshine.dll"));
+        candidates.push(cwd.join("dist").join("moonshine.dll"));
     }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dist").join("moonshine.dll"));
     candidates.push(PathBuf::from(
-        r"C:\Users\shubh\projects\wispr-byte\moonshine.dll",
+        r"C:\Users\shubh\projects\say-it\desktop\dist\moonshine.dll",
     ));
     candidates.into_iter().find(|p| p.exists()).map(|p| {
         if p.is_relative() {
@@ -641,7 +652,13 @@ impl MoonshineStream {
         Ok(parse_transcript_lines(out_ptr))
     }
 
-    pub fn stop_and_finalize(mut self) -> Result<String, String> {
+    pub fn stop_and_finalize(self) -> Result<String, String> {
+        self.stop_and_finalize_with_confidence().map(|(t, _, _)| t)
+    }
+
+    pub fn stop_and_finalize_with_confidence(
+        mut self,
+    ) -> Result<(String, Vec<WordConfidence>, f32), String> {
         if !self.stopped {
             self.stopped = true;
             let rc = unsafe { (self.lib.stop_stream)(self.tr_handle, self.stream_handle) };
@@ -650,13 +667,17 @@ impl MoonshineStream {
             }
         }
         let lines = self.update_transcription()?;
-        let text = lines
-            .into_iter()
-            .map(|l| l.text.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        Ok(text)
+        let mut texts = Vec::with_capacity(lines.len());
+        let mut all_words = Vec::new();
+        for l in lines {
+            let trimmed = l.text.trim();
+            if !trimmed.is_empty() {
+                texts.push(trimmed.to_string());
+            }
+            all_words.extend(l.words);
+        }
+        let mean_conf = compute_mean_confidence(&all_words);
+        Ok((texts.join(" "), all_words, mean_conf))
     }
 }
 
@@ -689,14 +710,49 @@ fn parse_transcript_lines(ptr: *const TranscriptC) -> Vec<TranscriptLine> {
                 } else {
                     CStr::from_ptr(l.text).to_string_lossy().into_owned()
                 };
+                let words = if !l.words.is_null() && l.word_count > 0 && l.word_count <= 4096 {
+                    let wslice = std::slice::from_raw_parts(l.words, l.word_count as usize);
+                    wslice
+                        .iter()
+                        .filter_map(|w| {
+                            if w.text.is_null() {
+                                return None;
+                            }
+                            let wt = CStr::from_ptr(w.text).to_string_lossy().trim().to_string();
+                            if wt.is_empty() {
+                                return None;
+                            }
+                            let conf = if w.confidence.is_finite() {
+                                w.confidence.clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            Some(WordConfidence {
+                                text: wt,
+                                confidence: conf,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 TranscriptLine {
                     id: l.id,
                     text,
                     is_complete: l.is_complete != 0,
+                    words,
                 }
             })
             .collect()
     }
+}
+
+pub fn compute_mean_confidence(words: &[WordConfidence]) -> f32 {
+    if words.is_empty() {
+        return 1.0;
+    }
+    let sum: f32 = words.iter().map(|w| w.confidence).sum();
+    (sum / words.len() as f32).clamp(0.0, 1.0)
 }
 
 fn parse_transcript_text(ptr: *const TranscriptC) -> String {

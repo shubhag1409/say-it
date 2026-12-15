@@ -3,6 +3,7 @@
 use crate::bandit_rl::{is_action_allowed_in_map, DecisionKind, DictationDecisionTrace};
 use crate::binary_store::{AppProfile, BinaryStore, LearnedCorrection};
 use crate::config::AppConfig;
+use crate::moonshine::WordConfidence;
 use crate::text_refiner::{clean_asr_artifacts, refine_sentence_with_options};
 use crate::win_context::{default_flags_for_category, ActiveWindowContext};
 use crate::word_predictor::{phonetic_code, tight_phonetic_code, WordPredictor};
@@ -94,6 +95,7 @@ impl Personalizer {
         best
     }
 
+    #[allow(dead_code)]
     pub fn apply_learned_corrections(
         &self,
         store: &BinaryStore,
@@ -102,7 +104,7 @@ impl Personalizer {
     ) -> (String, Vec<(String, String)>, HashSet<usize>) {
         let policy_probs = store.load_policy_win_probs(app_id);
         let (out, applied, protected, _) =
-            self.apply_learned_corrections_with_policy(store, text, app_id, &policy_probs);
+            self.apply_learned_corrections_with_policy(store, text, app_id, &policy_probs, &[]);
         (out, applied, protected)
     }
 
@@ -112,10 +114,25 @@ impl Personalizer {
         text: &str,
         app_id: &str,
         policy_probs: &HashMap<String, f32>,
+        word_confs: &[WordConfidence],
     ) -> (String, Vec<(String, String)>, HashSet<usize>, Vec<(bool, String, String)>) {
         let corrections = store.get_corrections(Some(app_id));
         if corrections.is_empty() || text.is_empty() {
             return (text.to_string(), Vec::new(), HashSet::new(), Vec::new());
+        }
+
+        let mut conf_map: HashMap<String, f32> = HashMap::new();
+        for wc in word_confs {
+            let key = wc
+                .text
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                .to_lowercase();
+            if !key.is_empty() {
+                conf_map
+                    .entry(key)
+                    .and_modify(|v| *v = v.min(wc.confidence))
+                    .or_insert(wc.confidence);
+            }
         }
 
         let mut exact_map: HashMap<&str, &LearnedCorrection> = HashMap::new();
@@ -164,10 +181,25 @@ impl Personalizer {
                         chosen = Some((false, c));
                     }
                 } else if width <= 2 {
-                    if let Some(c) = self.find_phonetic_match(&phrase_norm, &corrections) {
-                        let act = format!("{}->{}", c.spoken_norm, c.target_text);
-                        if is_action_allowed_in_map(policy_probs, DecisionKind::PhoneticRule, app_id, &act) {
-                            chosen = Some((true, c));
+                    // Only fire fuzzy phonetic replacements when ASR confidence is uncertain (or unavailable)
+                    // so clearly-heard words aren't rewritten by false-positive phonetic matches.
+                    let all_high_conf = !conf_map.is_empty()
+                        && core_words.iter().all(|w| {
+                            conf_map
+                                .get(&w.to_lowercase())
+                                .is_some_and(|&c| c >= 0.80)
+                        });
+                    if !all_high_conf {
+                        if let Some(c) = self.find_phonetic_match(&phrase_norm, &corrections) {
+                            let act = format!("{}->{}", c.spoken_norm, c.target_text);
+                            if is_action_allowed_in_map(
+                                policy_probs,
+                                DecisionKind::PhoneticRule,
+                                app_id,
+                                &act,
+                            ) {
+                                chosen = Some((true, c));
+                            }
                         }
                     }
                 }
@@ -254,6 +286,18 @@ impl Personalizer {
         ctx: &ActiveWindowContext,
         cfg: &AppConfig,
     ) -> PersonalizationResult {
+        self.personalize_with_context(store, raw_text, &[], ctx, cfg, None)
+    }
+
+    pub fn personalize_with_context(
+        &self,
+        store: &BinaryStore,
+        raw_text: &str,
+        word_confs: &[WordConfidence],
+        ctx: &ActiveWindowContext,
+        cfg: &AppConfig,
+        text_before: Option<&str>,
+    ) -> PersonalizationResult {
         let cleaned = clean_asr_artifacts(raw_text);
         if cleaned.is_empty() {
             return PersonalizationResult {
@@ -274,7 +318,13 @@ impl Personalizer {
         let policy_probs = store.load_policy_win_probs(&ctx.ui_id);
 
         let (mut replaced, applied, protected_indices, trace_rules) =
-            self.apply_learned_corrections_with_policy(store, &cleaned, &ctx.ui_id, &policy_probs);
+            self.apply_learned_corrections_with_policy(
+                store,
+                &cleaned,
+                &ctx.ui_id,
+                &policy_probs,
+                word_confs,
+            );
 
         let mut predicted_pair = None;
         if cfg.slow_speech_mode && cfg.word_prediction_enabled {
@@ -291,7 +341,10 @@ impl Personalizer {
         }
 
         let protected_words: HashSet<String> = applied.iter().map(|(_, d)| d.clone()).collect();
-        let should_cap = if cfg.per_app_adaptation {
+        let mid_sentence = text_before.is_some_and(cursor_is_mid_sentence);
+        let should_cap = if mid_sentence {
+            false
+        } else if cfg.per_app_adaptation {
             profile.auto_capitalize
         } else {
             true
@@ -317,12 +370,22 @@ impl Personalizer {
             replaced = refined;
         }
 
+        let mut ui_profile = profile.clone();
+        if mid_sentence {
+            ui_profile.auto_capitalize = false;
+        }
         let mut final_text = self.format_for_ui(
             &replaced,
-            Some(&profile),
+            Some(&ui_profile),
             &protected_indices,
             cfg.per_app_adaptation,
         );
+        if text_before.is_some_and(cursor_needs_leading_space)
+            && !final_text.is_empty()
+            && !final_text.starts_with(|c: char| c.is_whitespace() || ",.;:!?)]}".contains(c))
+        {
+            final_text.insert(0, ' ');
+        }
         if cfg.append_trailing_space && !final_text.is_empty() && !final_text.ends_with(' ') {
             final_text.push(' ');
         }
@@ -363,4 +426,22 @@ fn strip_edge_punct(tok: &str) -> (&str, &str, &str) {
         }
     }
     (&tok[..start], &tok[start..end], &tok[end..])
+}
+
+pub fn cursor_needs_leading_space(before: &str) -> bool {
+    let Some(last) = before.chars().last() else {
+        return false;
+    };
+    !last.is_whitespace() && !"([{\"'`/\\@#".contains(last)
+}
+
+pub fn cursor_is_mid_sentence(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(last) = trimmed.chars().last() else {
+        return false;
+    };
+    !".!?\n\r:([{\"'".contains(last)
 }

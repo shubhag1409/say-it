@@ -6,7 +6,7 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use nnnoiseless::DenoiseState;
 use std::f32::consts::PI;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -118,12 +118,29 @@ fn resample_linear_raw(src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     let out_len = ((src.len() as f64) * ratio).round().max(1.0) as usize;
     let mut out = Vec::with_capacity(out_len);
     let last = src.len() - 1;
+    let upsampling = dst_rate > src_rate && src.len() >= 4;
     for i in 0..out_len {
         let pos = (i as f64) / ratio;
         let idx = (pos.floor() as usize).min(last);
-        let next = (idx + 1).min(last);
-        let frac = (pos - idx as f64) as f32;
-        out.push(src[idx] * (1.0 - frac) + src[next] * frac);
+        let t = (pos - idx as f64) as f32;
+        if upsampling {
+            // 4-point Catmull-Rom cubic reduces upsampling imaging into 48 kHz RNNoise vs linear.
+            let p0 = src[idx.saturating_sub(1)];
+            let p1 = src[idx];
+            let p2 = src[(idx + 1).min(last)];
+            let p3 = src[(idx + 2).min(last)];
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let val = 0.5
+                * ((2.0 * p1)
+                    + (-p0 + p2) * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+            out.push(val.clamp(-1.0, 1.0));
+        } else {
+            let next = (idx + 1).min(last);
+            out.push(src[idx] * (1.0 - t) + src[next] * t);
+        }
     }
     out
 }
@@ -196,28 +213,28 @@ impl RnNoiseFrontend {
             resample_linear_raw(mono, src_rate, RNNOISE_RATE)
         };
 
-        // Smoothly adjust RNNoise pre-scale (1.0x..6.0x) so whisper speech (~0.002 RMS) enters RNNoise's
-        // normal operating range without over-suppressing faint consonants, then divide back after denoising.
-        let chunk_rms = (pcm48.iter().map(|v| v * v).sum::<f32>() / pcm48.len() as f32).sqrt();
-        if chunk_rms > 0.0005 {
-            let desired_pre = (0.04 / chunk_rms).clamp(1.0, 6.0);
-            self.pre_scale = self.pre_scale * 0.85 + desired_pre * 0.15;
-        }
-        let pre = self.pre_scale;
-
-        for s in pcm48 {
-            self.pending_48k.push((s * pre * I16_SCALE).clamp(-32767.0, 32767.0));
-        }
+        // Store unscaled 48 kHz samples so cross-chunk pending samples never see mismatched pre/inv scales.
+        self.pending_48k.extend_from_slice(&pcm48);
 
         let mut denoised_48k = Vec::with_capacity(self.pending_48k.len());
+        let mut in_frame = [0.0f32; DenoiseState::FRAME_SIZE];
         let mut out_frame = [0.0f32; DenoiseState::FRAME_SIZE];
         let mut peak_vad: Option<f32> = None;
 
         let full_frames = self.pending_48k.len() / DenoiseState::FRAME_SIZE;
         let consumed = full_frames * DenoiseState::FRAME_SIZE;
-        let inv_scale = 1.0 / (I16_SCALE * pre);
         for frame in self.pending_48k[..consumed].chunks_exact(DenoiseState::FRAME_SIZE) {
-            let vad = self.state.process_frame(&mut out_frame, frame);
+            let frame_rms = (frame.iter().map(|v| v * v).sum::<f32>() / frame.len() as f32).sqrt();
+            if frame_rms > 0.0005 {
+                let desired_pre = (0.04 / frame_rms).clamp(1.0, 6.0);
+                self.pre_scale = self.pre_scale * 0.85 + desired_pre * 0.15;
+            }
+            let pre = self.pre_scale;
+            let inv_scale = 1.0 / (I16_SCALE * pre);
+            for (dst, &src) in in_frame.iter_mut().zip(frame.iter()) {
+                *dst = (src * pre * I16_SCALE).clamp(-32767.0, 32767.0);
+            }
+            let vad = self.state.process_frame(&mut out_frame, &in_frame);
             peak_vad = Some(peak_vad.map_or(vad, |p| p.max(vad)));
 
             for sample in out_frame {
@@ -245,11 +262,15 @@ impl RnNoiseFrontend {
             return (Vec::new(), None);
         }
         let valid = self.pending_48k.len();
-        self.pending_48k.resize(DenoiseState::FRAME_SIZE, 0.0);
+        let pre = self.pre_scale;
+        let inv_scale = 1.0 / (I16_SCALE * pre);
+        let mut in_frame = [0.0f32; DenoiseState::FRAME_SIZE];
+        for (dst, &src) in in_frame.iter_mut().zip(self.pending_48k.iter()) {
+            *dst = (src * pre * I16_SCALE).clamp(-32767.0, 32767.0);
+        }
         let mut out_frame = [0.0f32; DenoiseState::FRAME_SIZE];
-        let vad = self.state.process_frame(&mut out_frame, &self.pending_48k);
+        let vad = self.state.process_frame(&mut out_frame, &in_frame);
         self.pending_48k.clear();
-        let inv_scale = 1.0 / (I16_SCALE * self.pre_scale);
         let trimmed: Vec<f32> = out_frame[..valid].iter().map(|s| s * inv_scale).collect();
         (self.filter_and_decimate_48k_to_16k(&trimmed), Some(vad))
     }
@@ -397,20 +418,31 @@ impl VoiceFrontendPipeline {
         }
     }
 
-    pub fn process_chunk(&mut self, mono: &[f32], src_rate: u32) -> Vec<f32> {
+    /// Returns `(agc_conditioned_16k, clean_pre_agc_16k)` so non-streaming fallback avoids double clipping.
+    pub fn process_chunk_with_clean(&mut self, mono: &[f32], src_rate: u32) -> (Vec<f32>, Vec<f32>) {
         let (clean_16k, vad_prob) = self.denoiser.process_to_16k(mono, src_rate);
         if clean_16k.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        self.agc.process_chunk_with_vad(&clean_16k, vad_prob)
+        let conditioned = self.agc.process_chunk_with_vad(&clean_16k, vad_prob);
+        (conditioned, clean_16k)
+    }
+
+    pub fn process_chunk(&mut self, mono: &[f32], src_rate: u32) -> Vec<f32> {
+        self.process_chunk_with_clean(mono, src_rate).0
+    }
+
+    pub fn flush_with_clean(&mut self) -> (Vec<f32>, Vec<f32>) {
+        let (clean_16k, vad_prob) = self.denoiser.flush_to_16k();
+        if clean_16k.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let conditioned = self.agc.process_chunk_with_vad(&clean_16k, vad_prob);
+        (conditioned, clean_16k)
     }
 
     pub fn flush(&mut self) -> Vec<f32> {
-        let (clean_16k, vad_prob) = self.denoiser.flush_to_16k();
-        if clean_16k.is_empty() {
-            return Vec::new();
-        }
-        self.agc.process_chunk_with_vad(&clean_16k, vad_prob)
+        self.flush_with_clean().0
     }
 }
 
@@ -421,10 +453,10 @@ pub fn normalize_quiet_utterance(samples_16k: &[f32], target_rms: f32) -> Vec<f3
     }
     let mean_sq = samples_16k.iter().map(|v| v * v).sum::<f32>() / samples_16k.len() as f32;
     let rms = mean_sq.sqrt();
-    if rms < 0.002 {
+    if rms < 0.0008 {
         return samples_16k.to_vec();
     }
-    let scale = (target_rms / rms).clamp(1.0, 3.2);
+    let scale = (target_rms / rms).clamp(1.0, 6.0);
     samples_16k
         .iter()
         .map(|v| (*v * scale * 1.05).tanh() * 0.95)
@@ -812,6 +844,72 @@ impl AudioCapture {
         }
         if let Some(tx) = self.chunk_tx.take() {
             let _ = tx.send(AudioStreamEvent::Ended);
+        }
+    }
+}
+
+/// Synthesizes a short, soft marimba-like PCM WAV cue (~115 ms, 24 kHz mono, ~5.5 KB)
+/// played on both dictation start and end without external asset files or extra steady RAM.
+pub fn build_chime_wav_bytes() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 24_000;
+    const DURATION_MS: u32 = 115;
+    const NUM_SAMPLES: usize = (SAMPLE_RATE as usize * DURATION_MS as usize) / 1000;
+    let data_bytes = (NUM_SAMPLES * 2) as u32;
+    let riff_size = 36 + data_bytes;
+
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // Byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let attack_samples = (SAMPLE_RATE as usize * 4) / 1000;
+    for i in 0..NUM_SAMPLES {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let attack = if i < attack_samples {
+            0.5 * (1.0 - (PI * i as f32 / attack_samples as f32).cos())
+        } else {
+            1.0
+        };
+        let decay = (-t * 28.0).exp();
+        // Gentle D5 fundamental + soft D6 harmonic tap
+        let tone = (2.0 * PI * 587.33 * t).sin() + 0.25 * (2.0 * PI * 1174.66 * t).sin();
+        let sample = (tone * attack * decay * 0.16 * 32767.0).clamp(-32767.0, 32767.0) as i16;
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+static CUE_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
+}
+
+/// Non-blocking playback of the dictation start/stop cue sound.
+pub fn play_dictation_cue() {
+    #[cfg(windows)]
+    {
+        const SND_ASYNC: u32 = 0x0001;
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_MEMORY: u32 = 0x0004;
+        let wav = CUE_WAV.get_or_init(build_chime_wav_bytes);
+        unsafe {
+            let _ = PlaySoundW(
+                wav.as_ptr() as *const u16,
+                std::ptr::null_mut(),
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            );
         }
     }
 }

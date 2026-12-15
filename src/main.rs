@@ -18,15 +18,15 @@ mod word_predictor;
 mod tests;
 
 use crate::audio_dsp::{
-    compute_visualizer_bars, normalize_quiet_utterance, AudioCapture, AudioStreamEvent,
-    CaptureSessionInfo, MicKind, PersistentMicCalibration, VoiceFrontendPipeline,
+    compute_visualizer_bars, normalize_quiet_utterance, play_dictation_cue, AudioCapture,
+    AudioStreamEvent, CaptureSessionInfo, MicKind, PersistentMicCalibration, VoiceFrontendPipeline,
 };
 use crate::binary_store::BinaryStore;
 use crate::config::{AppConfig, AppPaths, UiAppearanceConfig};
 use crate::correction_watcher::CorrectionWatcher;
 use crate::hotkey::{GlobalKeyboardManager, HotkeySignal};
 use crate::injector::{copy_text_to_clipboard, inject_text, is_foreground_target_still_active};
-use crate::moonshine::{ModelArch, MoonshineLib, MoonshineTranscriber};
+use crate::moonshine::{ModelArch, MoonshineLib, MoonshineTranscriber, WordConfidence};
 use crate::personalizer::Personalizer;
 use crate::ui::dashboard::DashboardManager;
 use crate::ui::overlay_pill::OverlayPill;
@@ -39,7 +39,8 @@ use crate::ui::{
     WM_APP_REFRESH_DASHBOARD, WM_APP_TRAY,
 };
 use crate::win_context::{
-    get_active_window_context, is_startup_enabled, set_startup_enabled, ActiveWindowContext,
+    extract_screen_keyterms, get_active_window_context, is_startup_enabled, read_caret_text_before,
+    set_startup_enabled, ActiveWindowContext,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
@@ -84,6 +85,16 @@ enum PillUiEvent {
     ShowNotice(String, bool),
 }
 
+#[derive(Default)]
+struct StreamCaptureResult {
+    raw_text: String,
+    word_confs: Vec<WordConfidence>,
+    had_speech: bool,
+    was_quiet_boosted: bool,
+    mic_name: String,
+    text_before: Option<String>,
+}
+
 struct ControllerState {
     hwnd: HWND,
     paths: AppPaths,
@@ -99,7 +110,7 @@ struct ControllerState {
     hands_free_mode: AtomicBool,
     active_ctx: Mutex<Option<ActiveWindowContext>>,
     stream_worker_stop: Mutex<Arc<AtomicBool>>,
-    stream_thread: Mutex<Option<thread::JoinHandle<(String, bool, bool, String)>>>,
+    stream_thread: Mutex<Option<thread::JoinHandle<StreamCaptureResult>>>,
     pill: OverlayPill,
     tray: TrayIcon,
     dashboard: DashboardManager,
@@ -210,16 +221,31 @@ fn load_model_async(st: Arc<ControllerState>) {
     });
 }
 
-fn apply_app_keyterms(tr: &MoonshineTranscriber, store: &BinaryStore, ui_id: &str) {
-    let raw_terms = store.get_keyterms_for_app(ui_id, 80);
-    let natural: Vec<String> = raw_terms
+fn apply_app_keyterms(
+    tr: &MoonshineTranscriber,
+    store: &BinaryStore,
+    ui_id: &str,
+    window_title: &str,
+    text_before: Option<&str>,
+) {
+    let raw_terms = store.get_keyterms_for_app(ui_id, 60);
+    let mut natural: Vec<String> = raw_terms
         .into_iter()
         .filter(|t| {
             let len = t.chars().count();
             (2..=28).contains(&len) && !t.contains(',') && !has_triple_repeat(t)
         })
-        .take(60)
+        .take(45)
         .collect();
+    let screen_terms = extract_screen_keyterms(window_title, text_before, 20);
+    for st in screen_terms {
+        if natural.len() >= 60 {
+            break;
+        }
+        if !natural.iter().any(|existing| existing.eq_ignore_ascii_case(&st)) {
+            natural.push(st);
+        }
+    }
     tr.set_keyterms(&natural);
 }
 
@@ -263,7 +289,10 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
     *st.active_ctx.lock().unwrap() = Some(ctx.clone());
     st.personalizer.get_or_create_profile(&st.store, &ctx);
 
-    let preferred_mic = st.config.lock().unwrap().input_device_name.clone();
+    let (preferred_mic, play_sound) = {
+        let g = st.config.lock().unwrap();
+        (g.input_device_name.clone(), g.sound_feedback)
+    };
     let start_res = st.capture.lock().unwrap().start(preferred_mic.as_deref());
 
     let (mut sess_info, mut rx): (CaptureSessionInfo, Receiver<AudioStreamEvent>) = match start_res {
@@ -275,6 +304,10 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
         }
     };
 
+    if play_sound {
+        play_dictation_cue();
+    }
+
     let mut waiting_bt_audio = sess_info.kind == MicKind::Bluetooth;
     if waiting_bt_audio {
         post_pill(
@@ -284,7 +317,6 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
     } else {
         post_pill(&st, PillUiEvent::ShowListening { hands_free });
     }
-    apply_app_keyterms(&tr, &st.store, &ctx.ui_id);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     *st.stream_worker_stop.lock().unwrap() = Arc::clone(&stop_flag);
@@ -297,17 +329,32 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
         .unwrap_or_default();
     initial_cal.gain_bias = st.store.read_policy_gain_bias_for_mic(&sess_info.device_name);
     let st_worker = Arc::clone(&st);
+    let ctx_for_worker = ctx.clone();
 
-    let handle = thread::spawn(move || -> (String, bool, bool, String) {
+    let handle = thread::spawn(move || -> StreamCaptureResult {
+        // Probe UIA caret context & bias keyterms on the worker thread so audio capture never waits.
+        let text_before = read_caret_text_before(240);
+        apply_app_keyterms(
+            &tr,
+            &st_worker.store,
+            &ctx_for_worker.ui_id,
+            &ctx_for_worker.window_title,
+            text_before.as_deref(),
+        );
+
         let Ok(stream) = tr.create_stream() else {
-            return (String::new(), false, false, sess_info.device_name);
+            return StreamCaptureResult {
+                mic_name: sess_info.device_name,
+                text_before,
+                ..Default::default()
+            };
         };
         let mut frontend = VoiceFrontendPipeline::new(initial_cal);
         let mut latest_lines: BTreeMap<u64, String> = BTreeMap::new();
         let mut last_update = Instant::now();
         let bt_started = Instant::now();
         let mut raw_16k_fallback: Vec<f32> = Vec::new();
-        let max_fb_samples = 16000 * 12;
+        let max_fb_samples = 16000 * 16;
 
         loop {
             let ev = match rx.recv_timeout(std::time::Duration::from_millis(25)) {
@@ -401,12 +448,12 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
                 }
             }
 
-            let conditioned = frontend.process_chunk(&merged, sess_info.sample_rate);
+            let (conditioned, clean_16k) = frontend.process_chunk_with_clean(&merged, sess_info.sample_rate);
             if !conditioned.is_empty() {
                 post_pill(&st_worker, PillUiEvent::AudioLevels(compute_visualizer_bars(&conditioned)));
                 if raw_16k_fallback.len() < max_fb_samples {
                     let room = max_fb_samples - raw_16k_fallback.len();
-                    raw_16k_fallback.extend_from_slice(&conditioned[..conditioned.len().min(room)]);
+                    raw_16k_fallback.extend_from_slice(&clean_16k[..clean_16k.len().min(room)]);
                 }
                 let _ = stream.add_audio(&conditioned, 16000);
             }
@@ -426,24 +473,27 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
             if stop_flag.load(Ordering::Relaxed) {
                 while let Ok(extra_ev) = rx.try_recv() {
                     if let AudioStreamEvent::Samples(extra) = extra_ev {
-                        let cond = frontend.process_chunk(&extra, sess_info.sample_rate);
+                        let (cond, clean) = frontend.process_chunk_with_clean(&extra, sess_info.sample_rate);
                         if !cond.is_empty() {
                             if raw_16k_fallback.len() < max_fb_samples {
                                 let room = max_fb_samples - raw_16k_fallback.len();
-                                raw_16k_fallback.extend_from_slice(&cond[..cond.len().min(room)]);
+                                raw_16k_fallback.extend_from_slice(&clean[..clean.len().min(room)]);
                             }
                             let _ = stream.add_audio(&cond, 16000);
                         }
                     }
                 }
-                let tail = frontend.flush();
+                let (tail, clean_tail) = frontend.flush_with_clean();
                 if !tail.is_empty() {
                     if raw_16k_fallback.len() < max_fb_samples {
                         let room = max_fb_samples - raw_16k_fallback.len();
-                        raw_16k_fallback.extend_from_slice(&tail[..tail.len().min(room)]);
+                        raw_16k_fallback.extend_from_slice(&clean_tail[..clean_tail.len().min(room)]);
                     }
                     let _ = stream.add_audio(&tail, 16000);
                 }
+                // Feed a short 280 ms silence tail so Moonshine's streaming encoder flushes final phonemes.
+                const END_PAD: [f32; 4480] = [0.0; 4480];
+                let _ = stream.add_audio(&END_PAD, 16000);
                 break;
             }
         }
@@ -455,27 +505,44 @@ fn handle_start_recording(st: Arc<ControllerState>, hands_free: bool) {
             .insert(sess_info.device_name.clone(), frontend.agc.calibration_snapshot());
         let has_speech = frontend.agc.has_sustained_speech();
         let was_quiet_boosted = frontend.agc.max_gain_applied >= 3.5;
-        let mut final_raw = stream.stop_and_finalize().unwrap_or_default();
+        let (mut final_raw, mut word_confs, mean_conf) =
+            stream.stop_and_finalize_with_confidence().unwrap_or_else(|_| (String::new(), Vec::new(), 1.0));
         if final_raw.trim().is_empty() && !latest_lines.is_empty() {
             final_raw = latest_lines.into_values().collect::<Vec<_>>().join(" ");
         }
 
         // Hallucination guard: discard pure noise artifacts when no sustained speech occurred
         if !has_speech {
-            return (String::new(), false, false, sess_info.device_name);
+            return StreamCaptureResult {
+                mic_name: sess_info.device_name,
+                text_before,
+                ..Default::default()
+            };
         }
 
         let stream_words = final_raw.split_whitespace().count();
         let sparse_quiet_hit = stream_words <= 2 && raw_16k_fallback.len() >= 16000 * 2;
-        if (final_raw.trim().is_empty() || sparse_quiet_hit) && raw_16k_fallback.len() >= 2400 {
+        let low_conf_hit = stream_words >= 3 && mean_conf < 0.62 && raw_16k_fallback.len() >= 16000;
+        if (final_raw.trim().is_empty() || sparse_quiet_hit || low_conf_hit)
+            && raw_16k_fallback.len() >= 2400
+        {
             let norm = normalize_quiet_utterance(&raw_16k_fallback, 0.16);
             if let Ok(fb) = tr.transcribe_without_streaming(&norm, 16000) {
-                if fb.split_whitespace().count() > stream_words {
+                let fb_words = fb.split_whitespace().count();
+                if fb_words > stream_words || (low_conf_hit && fb_words >= stream_words) {
                     final_raw = fb;
+                    word_confs.clear();
                 }
             }
         }
-        (final_raw, true, was_quiet_boosted, sess_info.device_name)
+        StreamCaptureResult {
+            raw_text: final_raw,
+            word_confs,
+            had_speech: true,
+            was_quiet_boosted,
+            mic_name: sess_info.device_name,
+            text_before,
+        }
     });
 
     *st.stream_thread.lock().unwrap() = Some(handle);
@@ -500,6 +567,9 @@ fn handle_stop_recording(st: Arc<ControllerState>) {
         return;
     }
 
+    if st.config.lock().unwrap().sound_feedback {
+        play_dictation_cue();
+    }
     post_pill(&st, PillUiEvent::ShowProcessing);
     let t0 = Instant::now();
     st.capture.lock().unwrap().stop(120);
@@ -514,22 +584,29 @@ fn handle_stop_recording(st: Arc<ControllerState>) {
         .unwrap_or_else(get_active_window_context);
 
     thread::spawn(move || {
-        let (raw_text, had_speech, was_quiet, used_mic) = match handle {
+        let cap_res = match handle {
             Some(h) => h.join().unwrap_or_default(),
-            None => (String::new(), false, false, String::new()),
+            None => StreamCaptureResult::default(),
         };
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
-        if !had_speech || raw_text.trim().is_empty() {
+        if !cap_res.had_speech || cap_res.raw_text.trim().is_empty() {
             post_pill(&st, PillUiEvent::SetIdle);
             trim_working_set();
             return;
         }
 
         let cfg = st.config.lock().unwrap().clone();
-        let mut pers = st.personalizer.personalize(&st.store, &raw_text, &ctx, &cfg);
-        pers.trace.was_quiet_boosted = was_quiet;
-        pers.trace.mic_name = used_mic;
+        let mut pers = st.personalizer.personalize_with_context(
+            &st.store,
+            &cap_res.raw_text,
+            &cap_res.word_confs,
+            &ctx,
+            &cfg,
+            cap_res.text_before.as_deref(),
+        );
+        pers.trace.was_quiet_boosted = cap_res.was_quiet_boosted;
+        pers.trace.mic_name = cap_res.mic_name;
         if pers.final_text.trim().is_empty() {
             post_pill(&st, PillUiEvent::SetIdle);
             trim_working_set();
@@ -566,7 +643,7 @@ fn handle_stop_recording(st: Arc<ControllerState>) {
         let hist_id = st.store.append_history(
             &ctx.ui_id,
             &ctx.window_title,
-            &raw_text,
+            &cap_res.raw_text,
             &pers.final_text,
             0.0,
             elapsed_ms,
